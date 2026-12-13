@@ -32,12 +32,44 @@ Test status (all passing locally):
 - eslint, prettier, tsc (all workspaces + e2e) clean. smoke.sh 10/10 against the built server.
 - Docker image not built locally (package downloads inside Dockerfiles fail the sandbox proxy); CI builds it.
 
+Next steps (as of run 1; see run 2 below for the current list).
+
+## Run 2 (Dec 13, 4:40 PM): log compaction and benchmark
+
+Done:
+
+- Core: `mergeDocState` (state-based per-field LWW join with conflict classification via the two
+  version vectors), protocol `snapshot` continuation in requests and `SnapshotPage` in responses
+  (`MAX_SNAPSHOT_PAGE` 500).
+- Server: `compact(space, upTo)` folds the log prefix into `snapshots` + `snapshot_docs` and deletes
+  it in one IMMEDIATE tx (SQLite and Memory stores, same contract); head stays correct after
+  everything is folded; retried pushes of folded ops are still acknowledged; `snapshotPage` keyed by
+  (collection, id) in one read tx; `compactSpaces` policy + `Compactor` timer
+  (`COMPACT_INTERVAL_MS`/`COMPACT_RETAIN_OPS`/`COMPACT_MIN_OPS`); `POST /api/admin/compact` behind
+  `ADMIN_TOKEN` (timing-safe bearer check); metrics (compactions, ops compacted, snapshot docs served);
+  `/api/stats` reports `compactedAt`. SyncService answers a cursor older than the snapshot with a page;
+  a continuation for an older snapshot restarts.
+- Client: snapshot pages merged in the same IndexedDB tx as the rest of the response; continuation
+  persisted in `meta.snapshot`, so an interrupted download resumes; snapshot vv merged on the last page.
+- Tests: core property tests (prefix snapshot + suffix == all ops; 3-replica simulation converges with
+  random compactions), store contract, service paging/restart, compaction policy/timer, admin endpoint,
+  client engine (paged bootstrap, resume, offline across compaction), 2 Playwright specs, smoke now
+  12 checks with `ADMIN_TOKEN` (CI also checks the snapshot survives a container restart).
+- `scripts/bench.mjs` (`npm run bench`) + README Benchmarks: 10k ops push ~40k ops/s, pull ~220k ops/s;
+  at 100k ops a new device needs 1.0 MiB / 10 requests from the snapshot vs 21 MiB / 100 replaying.
+- Fixed found while building: smoke `echo | grep -q` under pipefail can SIGPIPE on large bodies (use
+  here-strings); e2e "check then compact" raced the optimistic checkbox write (poll the server).
+
+Test status (all passing locally):
+
+- core 56, server 69, client 37 vitest (162 unit/integration).
+- Playwright 8 e2e, 64/64 with `--repeat-each 8 --workers 4`.
+- eslint, prettier, tsc clean. smoke.sh 12/12 against the built server.
+
 Next steps:
 
-1. Log compaction: server snapshot of merged docs at position N, truncate the log before it, new
-   clients bootstrap from the snapshot (`cursor < compactedAt` -> snapshot response); tests.
-2. Sync benchmark script (ops/s push+pull through HTTP, 10k ops) with results in the README.
-3. Client bundle: zod is most of the 344 kB JS; use `zod/mini` or hand validators on the client.
-4. Update flow for the service worker ("new version" toast) and an e2e test for it.
-5. Field-level history / per-device names (friendly labels instead of replica ids) in the UI.
-6. Final polish run: README numbers, screenshots, docs drift test.
+1. Client bundle: zod is most of the ~348 kB JS; use `zod/mini` or hand validators on the client.
+2. Service worker update flow ("new version" toast) and an e2e test for it.
+3. Friendly device names instead of replica ids in the conflicts panel.
+4. Final polish run (Dec 14 10:40 PM): README numbers, screenshots, README drift test
+   (every env var in the config table, every endpoint listed).

@@ -31,6 +31,8 @@ Workbox precaching, `ws`, `zod`).
   re-read; the Web Locks API makes sure only one context syncs a space at a time.
 - **Conflicts you can see.** Two devices edit the same task offline: different fields both survive,
   the same field keeps the later edit, and the overwritten value is listed with a one-click restore.
+- **Log compaction.** The server folds old operations into a snapshot; new or long-offline devices
+  bootstrap from it in resumable pages instead of replaying history (20x fewer bytes at 100k ops).
 - **Spaces.** `?space=team-1` gives an independent dataset (own log, own pokes, own IndexedDB
   database). Tests use one space each.
 
@@ -56,12 +58,17 @@ flowchart LR
     direction TB
     API["POST /api/sync<br/>validate (zod) · skew guard"]
     LOG[("SQLite (node:sqlite)<br/>ops (append-only log) · replicas(seq)<br/>docs (merged) · rejected")]
+    SNAP[("snapshots · snapshot_docs<br/>(compacted log prefix)")]
+    CMP["Compactor<br/>keep newest N ops, fold the rest"]
     HUB["WebSocket hub<br/>/ws?space=…"]
     API --> LOG
+    CMP -- "fold + delete, one tx" --> LOG
+    CMP --> SNAP
+    API -- "cursor older than snapshot" --> SNAP
     API -- "log grew" --> HUB
   end
   ENG -- "push ops + cursor" --> API
-  API -- "accepted · rejected · others' ops" --> ENG
+  API -- "accepted · rejected · others' ops<br/>(or a snapshot page)" --> ENG
   HUB -- "poke {head}" --> CTL
 ```
 
@@ -142,6 +149,50 @@ and an edit racing a delete is not lost (it is visible in the Trash and comes ba
 - **Atomicity.** Append, per-replica sequence and merged document update happen in one `BEGIN
 IMMEDIATE` SQLite transaction (`synchronous=FULL`, WAL).
 
+### Log compaction
+
+An operation log grows forever, and a new device would have to replay all of it. The server
+therefore compacts each space in the background (`COMPACT_INTERVAL_MS`): it keeps the newest
+`COMPACT_RETAIN_OPS` operations, and folds everything older into a **snapshot** (the merged documents
+as of log position `at`, plus the version vector of every folded operation), deleting those log
+entries, all in one SQLite transaction.
+
+```mermaid
+sequenceDiagram
+  participant N as New or long-offline device
+  participant S as Sync server
+  N->>S: POST /api/sync {cursor: 0, ops: outbox}
+  Note over S: cursor < snapshot.at: the ops it needs are gone
+  S-->>N: {accepted, ops: [], snapshot: {at, vv, docs[0..500], next}, cursor: 0}
+  N->>N: merge docs field by field, remember {at, next} in meta (one tx)
+  N->>S: POST /api/sync {cursor: 0, snapshot: {at, after: next}}
+  S-->>N: {snapshot: {docs[500..], next: null}, cursor: at}
+  N->>N: merge, vv := vv ⊔ snapshot.vv, cursor := at
+  N->>S: POST /api/sync {cursor: at}
+  S-->>N: ops after the snapshot, as usual
+```
+
+Why this stays correct:
+
+- **Merging a snapshot equals replaying its operations.** Per-field LWW is a join (max by HLC), so
+  folding a log prefix into documents and merging those into a device gives the same state as applying
+  every operation (`mergeDocState`; a fast-check property checks prefix-snapshot + suffix ops ≡ all
+  ops, and the 3-replica simulation converges with random compactions interleaved).
+- **Pending local edits survive.** A device that was offline across a compaction keeps its outbox;
+  the snapshot merges into its documents field by field, so its newer writes keep winning and are
+  pushed as usual. Conflicts are still classified: an overwrite is reported when the losing write
+  was unknown to the other side (the snapshot's version vector does not cover a pending local write,
+  or the device's vector does not cover a snapshot field).
+- **Causal context is kept.** The snapshot's version vector becomes the device's, so its next edits
+  carry deps that cover everything folded in, and other devices do not see false conflicts.
+- **Paging is consistent and resumable.** Snapshots are immutable until the next compaction, pages are
+  keyed by `(collection, id)`, and the continuation is stored in IndexedDB with the merged pages, so an
+  interrupted download resumes where it stopped. If the server compacted again meanwhile, the read
+  restarts on the new snapshot (merging is idempotent, so pages already applied do no harm).
+- **Retries still work.** Per-replica sequence numbers are not compacted, so a retried push of a
+  folded operation is acknowledged as a duplicate. (What is lost is the check that a _different_
+  operation reuses that sequence number; a correct client never does that.)
+
 ## Running it
 
 Requires Node 22.13+ (for the built-in `node:sqlite`).
@@ -172,27 +223,32 @@ docker compose up --build                 # http://localhost:8787, log stored in
 
 ### Configuration
 
-| Variable            | Default        | Meaning                                                         |
-| ------------------- | -------------- | --------------------------------------------------------------- |
-| `HOST`              | `127.0.0.1`    | Interface to bind (`0.0.0.0` in the Docker image).              |
-| `PORT`              | `8787`         | HTTP / WebSocket port.                                          |
-| `DB_PATH`           | `data/sync.db` | SQLite file for the operation log, or `:memory:`.               |
-| `STATIC_DIR`        | (empty)        | Built PWA to serve (`client/dist`); empty serves the API only.  |
-| `MAX_BODY_BYTES`    | `2097152`      | Largest accepted request body.                                  |
-| `MAX_CLOCK_SKEW_MS` | `300000`       | Refuse ops stamped further than this ahead of the server clock. |
-| `WS_HEARTBEAT_MS`   | `30000`        | WebSocket ping interval; dead sockets are dropped.              |
-| `LOG_REQUESTS`      | `false`        | Log one line per HTTP request.                                  |
+| Variable              | Default        | Meaning                                                                    |
+| --------------------- | -------------- | -------------------------------------------------------------------------- |
+| `HOST`                | `127.0.0.1`    | Interface to bind (`0.0.0.0` in the Docker image).                         |
+| `PORT`                | `8787`         | HTTP / WebSocket port.                                                     |
+| `DB_PATH`             | `data/sync.db` | SQLite file for the operation log, or `:memory:`.                          |
+| `STATIC_DIR`          | (empty)        | Built PWA to serve (`client/dist`); empty serves the API only.             |
+| `MAX_BODY_BYTES`      | `2097152`      | Largest accepted request body.                                             |
+| `MAX_CLOCK_SKEW_MS`   | `300000`       | Refuse ops stamped further than this ahead of the server clock.            |
+| `WS_HEARTBEAT_MS`     | `30000`        | WebSocket ping interval; dead sockets are dropped.                         |
+| `LOG_REQUESTS`        | `false`        | Log one line per HTTP request.                                             |
+| `COMPACT_INTERVAL_MS` | `300000`       | How often to compact the log; `0` turns background compaction off.         |
+| `COMPACT_RETAIN_OPS`  | `10000`        | Newest operations per space that always stay in the log.                   |
+| `COMPACT_MIN_OPS`     | `1000`         | Compact a space only once at least this many ops can be folded.            |
+| `ADMIN_TOKEN`         | (empty)        | Bearer token for `POST /api/admin/compact` (16+ chars); empty disables it. |
 
 ### HTTP API
 
-| Endpoint                                 | Purpose                                                                              |
-| ---------------------------------------- | ------------------------------------------------------------------------------------ |
-| `POST /api/sync`                         | Push outbox + pull others' ops after `cursor` (see `packages/core/src/protocol.ts`). |
-| `GET /ws?space=…`                        | WebSocket; server sends `hello` and `poke {head}` (receive-only).                    |
-| `GET /api/docs?space=…&collection=tasks` | Merged documents, with per-field winners (debugging, tests).                         |
-| `GET /api/stats?space=…`                 | Log head, store counts, WebSocket clients.                                           |
-| `GET /metrics`                           | Prometheus metrics (requests, ops appended/duplicate/rejected, latency).             |
-| `GET /healthz`                           | Liveness.                                                                            |
+| Endpoint                                   | Purpose                                                                                                  |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `POST /api/sync`                           | Push outbox + pull others' ops after `cursor` (see `packages/core/src/protocol.ts`).                     |
+| `GET /ws?space=…`                          | WebSocket; server sends `hello` and `poke {head}` (receive-only).                                        |
+| `GET /api/docs?space=…&collection=tasks`   | Merged documents, with per-field winners (debugging, tests).                                             |
+| `GET /api/stats?space=…`                   | Log head, snapshot position, store counts, WebSocket clients.                                            |
+| `POST /api/admin/compact?space=…&retain=N` | Compact now, keeping the newest `N` ops (default 0). Needs `Authorization: Bearer $ADMIN_TOKEN`.         |
+| `GET /metrics`                             | Prometheus metrics (requests, ops appended/duplicate/rejected/compacted, snapshot docs served, latency). |
+| `GET /healthz`                             | Liveness.                                                                                                |
 
 ## Tests
 
@@ -202,23 +258,46 @@ npx playwright test      # end-to-end against the production build (run npm run 
 npm run lint && npm run typecheck && npm run format:check
 ```
 
-| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------ | ----: | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (vitest) |    49 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server.                                                                                                                          |
-| `server` (vitest)        |    42 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence); protocol paging and skew guard; HTTP errors (400/405/413/415), static caching, path traversal, WebSocket pokes per space.                                                                                                                |
-| `client` (vitest)        |    34 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library. |
-| Playwright (Chromium)    |     6 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline.                                     |
+| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------ | ----: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core` (vitest) |    56 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops.                                                                                                                                            |
+| `server` (vitest)        |    69 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer; HTTP errors (400/401/405/413/415), admin endpoint, static caching, path traversal, WebSocket pokes per space.                                                                               |
+| `client` (vitest)        |    37 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library. |
+| Playwright (Chromium)    |     8 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges.                                      |
 
 CI (GitHub Actions) runs lint, format, type-check, unit tests and build, then the Playwright suite,
-then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (including a
-restart to check the log survives on the volume).
+then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (12 checks,
+including compaction and a snapshot bootstrap, then a restart to check the log and the snapshot survive
+on the volume).
+
+## Benchmarks
+
+[`scripts/bench.mjs`](scripts/bench.mjs) drives the built server over HTTP with a file-backed SQLite
+log (`npm run build && npm run bench`). Server-side cost only: client-side IndexedDB work is not
+included. Laptop-class sandbox, Node 22, median of three runs:
+
+| Step (10,000 ops over 2,000 tasks, 10 devices) |      Items |   Time |     Throughput | Transferred | Requests |
+| ---------------------------------------------- | ---------: | -----: | -------------: | ----------: | -------: |
+| push (10 devices, 200 ops/request)             |     10,000 | 250 ms |   40,000 ops/s |             |          |
+| pull: a new device replays the full log        |     10,000 |  45 ms |  220,000 ops/s |     2.0 MiB |       10 |
+| compact the log into a snapshot                |     10,000 |  55 ms |  182,000 ops/s |             |          |
+| bootstrap from the snapshot                    | 2,000 docs |  14 ms | 143,000 docs/s |     0.4 MiB |        4 |
+
+With 100,000 ops over 5,000 tasks (`--ops 100000 --docs 5000 --devices 20`) pushes run at ~51,000
+ops/s, and a new device needs **1.0 MiB in 10 requests from the snapshot instead of 21 MiB in 100
+requests** to replay the log (12x faster on the server, 20x fewer bytes). The gain grows with the
+number of edits per document, which is exactly what a long-lived task list accumulates.
 
 ## Design notes and limits
 
-- **Operation log, not snapshots.** Clients exchange operations, never whole documents, so a push is
-  small and idempotent and the server can answer "what changed since position N" with one indexed
-  range scan. The cost is a log that grows forever; compaction (snapshot + truncate, with new clients
-  bootstrapping from the snapshot) is the planned next step.
+- **Operation log first, snapshots for catch-up.** Clients exchange operations, never whole documents,
+  so a push is small and idempotent and the server can answer "what changed since position N" with one
+  indexed range scan. Compaction bounds the log; a device that is further behind than the retained
+  window downloads the whole snapshot (every document), not a diff, which is the right trade for a
+  task list but would want per-document change tracking for very large spaces.
+- **Snapshot storage.** The snapshot is kept separately from the merged `docs` table (which is always
+  at the head), so a snapshot page never mixes in writes that are still in the log. That costs a second
+  copy of each document.
 - **Version vectors grow with the number of devices** that ever wrote to a space. That is fine for a
   personal or team task list; a system with thousands of writers would prune entries for replicas
   that have been compacted away.
@@ -234,10 +313,10 @@ restart to check the log survives on the volume).
 
 ```
 packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · schema.ts · protocol.ts
-server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
+server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
 client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · sw.ts · App.tsx · components/
 e2e/                Playwright specs
-scripts/            smoke.sh · screenshots.mjs
+scripts/            smoke.sh · bench.mjs · screenshots.mjs
 ```
 
 ## License
