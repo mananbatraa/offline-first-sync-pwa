@@ -155,4 +155,98 @@ describe('SyncEngine against the real sync service', () => {
       { numRuns: 40 },
     );
   });
+
+  describe('after the server compacts its log', () => {
+    it('a new device bootstraps from the snapshot in pages, then pulls the rest', async () => {
+      const laptop = await openDevice('laptop');
+      for (let i = 0; i < 520; i++) {
+        await laptop.write('tasks', `t${String(i).padStart(3, '0')}`, { title: `task ${i}` }, 1000 + i);
+      }
+      await engineFor(laptop, server, 'default', 500).sync();
+      server.store.compact('default', server.store.head('default'));
+      await laptop.write('tasks', 't000', { done: true }, 5000);
+      await engineFor(laptop, server).sync();
+
+      const phone = await openDevice('phone');
+      const before = server.requests;
+      const summary = await engineFor(phone, server).sync();
+      expect(server.requests - before).toBe(3); // two snapshot pages, then the log
+      expect(summary.pulled).toBe(521); // 520 snapshot docs + 1 op
+      expect(summary.conflicts).toEqual([]);
+      const tasks = await values(phone);
+      expect(Object.keys(tasks)).toHaveLength(520);
+      expect(tasks.t000).toEqual({ title: 'task 0', done: true });
+      const meta = await phone.meta();
+      expect(meta.snapshot).toBeUndefined();
+      expect(meta.vv).toEqual({ laptop: 521 });
+      expect(meta.cursor).toBe(server.store.head('default'));
+
+      // Its next edit causes no conflict on the laptop (deps cover the snapshot).
+      await phone.write('tasks', 't001', { title: 'edited on phone' });
+      await engineFor(phone, server).sync();
+      const back = await engineFor(laptop, server).sync();
+      expect(back.conflicts).toEqual([]);
+      expect((await values(laptop)).t001).toEqual({ title: 'edited on phone' });
+    });
+
+    it('resumes an interrupted snapshot download where it stopped', async () => {
+      const laptop = await openDevice('laptop');
+      for (let i = 0; i < 700; i++) await laptop.write('tasks', `t${i}`, { title: `${i}` }, 1000 + i);
+      await engineFor(laptop, server, 'default', 500).sync();
+      server.store.compact('default', server.store.head('default'));
+
+      const phone = await openDevice('phone');
+      server.dropResponses = 0;
+      // Let the first page through, then cut the network.
+      const transport = server.transport();
+      let calls = 0;
+      const flaky = {
+        sync: async (req: Parameters<typeof transport.sync>[0]) => {
+          if (++calls > 1) throw new TypeError('Failed to fetch');
+          return transport.sync(req);
+        },
+      };
+      const { SyncEngine } = await import('../src/lib/sync-engine.ts');
+      await expect(new SyncEngine(phone, flaky, { space: 'default' }).sync()).rejects.toThrow(/fetch/);
+      const meta = await phone.meta();
+      expect(meta.snapshot).toMatchObject({ at: server.store.compactedAt('default') });
+      expect(meta.cursor).toBe(0);
+      expect(Object.keys(await values(phone))).toHaveLength(500);
+
+      const rest = await engineFor(phone, server).sync();
+      expect(rest.pulled).toBe(200);
+      expect(Object.keys(await values(phone))).toHaveLength(700);
+      expect((await phone.meta()).snapshot).toBeUndefined();
+    });
+
+    it('a device that was offline past the snapshot keeps its pending edits and converges', async () => {
+      const laptop = await openDevice('laptop');
+      const phone = await openDevice('phone');
+      await laptop.write('tasks', 't1', { title: 'milk', done: false }, 1000);
+      await engineFor(laptop, server).sync();
+      await engineFor(phone, server).sync();
+
+      // Phone goes offline and edits; meanwhile the laptop edits the same task and the server compacts.
+      await phone.write('tasks', 't1', { title: 'phone title' }, 2000);
+      await phone.write('tasks', 't2', { title: 'new on phone' }, 2001);
+      await laptop.write('tasks', 't1', { title: 'laptop title', done: true }, 3000);
+      await engineFor(laptop, server).sync();
+      server.store.compact('default', server.store.head('default'));
+
+      const p = await engineFor(phone, server).sync();
+      expect(p.pushed).toBe(2);
+      // Concurrent titles: the larger HLC wins and the overwrite is reported once.
+      expect(p.conflicts).toHaveLength(1);
+      const [c] = p.conflicts;
+      expect(c).toMatchObject({ docId: 't1', field: 'title' });
+      expect([c!.kept.value, c!.discarded.value].sort()).toEqual(['laptop title', 'phone title']);
+      await engineFor(laptop, server).sync();
+      const expected = { t1: { title: c!.kept.value, done: true }, t2: { title: 'new on phone' } };
+      expect(await values(phone)).toEqual(expected);
+      expect(await values(laptop)).toEqual(expected);
+      expect(Object.fromEntries(server.store.docs('default', 'tasks').map((d) => [d.id, docValues(d)]))).toEqual(
+        expected,
+      );
+    });
+  });
 });

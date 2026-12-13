@@ -107,7 +107,14 @@ export class SyncEngine {
       const meta = await this.store.meta();
       const ops = await this.store.pending(this.batchSize);
       const res = await this.transport.sync(
-        { protocol: PROTOCOL_VERSION, space: this.opts.space, replica: meta.replica, cursor: meta.cursor, ops },
+        {
+          protocol: PROTOCOL_VERSION,
+          space: this.opts.space,
+          replica: meta.replica,
+          cursor: meta.cursor,
+          ops,
+          ...(meta.snapshot ? { snapshot: meta.snapshot } : {}),
+        },
         signal,
       );
       const summary = await this.store.applyResponse(res, this.now());

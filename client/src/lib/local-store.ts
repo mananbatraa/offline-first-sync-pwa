@@ -1,12 +1,15 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import {
   applyOp,
+  compareHlc,
   decodeHlc,
+  mergeDocState,
   encodeHlc,
   opId,
   receive,
   tick,
   vvCovers,
+  vvMerge,
   vvSet,
   zeroHlc,
   type Conflict,
@@ -16,6 +19,7 @@ import {
   type JsonValue,
   type Op,
   type RejectedOp,
+  type SnapshotCursor,
   type SyncResponse,
   type VersionVector,
 } from '@ofs/core';
@@ -32,6 +36,8 @@ export interface Meta {
   /** Position in the server log up to which this device has pulled. */
   readonly cursor: number;
   readonly lastSyncAt: number | null;
+  /** Progress through a server snapshot that is being downloaded in pages. */
+  readonly snapshot?: SnapshotCursor;
 }
 
 export interface StoredConflict extends Conflict {
@@ -55,7 +61,7 @@ interface Schema extends DBSchema {
 }
 
 export interface ApplySummary {
-  /** Remote operations merged (not counting duplicates). */
+  /** Remote operations merged (not counting duplicates), plus snapshot documents merged. */
   readonly applied: number;
   /** Local operations the server accepted (removed from the outbox). */
   readonly acked: number;
@@ -249,6 +255,30 @@ export class LocalStore {
       applied++;
     }
 
+    let snapshot: SnapshotCursor | undefined;
+    if (res.snapshot) {
+      // The log before our cursor was compacted: merge the server's documents
+      // page by page. Pending local writes stay in the outbox and in `docs`
+      // (they win or lose per field exactly as their operations would).
+      const page = res.snapshot;
+      let maxHlc: string | null = null;
+      for (const incoming of page.docs) {
+        const key = docKey(incoming.collection, incoming.id);
+        const result = mergeDocState(await docs.get(key), incoming, meta.vv, page.vv);
+        await docs.put(result.doc, key);
+        if (result.changed.length > 0) changed = true;
+        conflicts.push(...result.conflicts);
+        for (const f of Object.values(incoming.fields)) {
+          if (maxHlc === null || compareHlc(f.hlc, maxHlc) > 0) maxHlc = f.hlc;
+        }
+        applied++;
+      }
+      if (maxHlc !== null) meta = { ...meta, clock: receive(meta.clock, decodeHlc(maxHlc), now) };
+      // Only the last page makes the snapshot's version vector ours.
+      if (page.next === null) meta = { ...meta, vv: vvMerge(meta.vv, page.vv) };
+      snapshot = page.next === null ? undefined : { at: page.at, after: page.next };
+    }
+
     const conflictStore = tx.objectStore('conflicts');
     for (const c of conflicts) await conflictStore.add({ ...c, at: now });
     if (conflicts.length > 0) {
@@ -260,7 +290,12 @@ export class LocalStore {
       }
     }
 
-    await metaStore.put({ ...meta, cursor: Math.max(meta.cursor, res.cursor), lastSyncAt: now }, 'meta');
+    const { snapshot: _done, ...rest } = meta;
+    void _done;
+    await metaStore.put(
+      { ...rest, ...(snapshot ? { snapshot } : {}), cursor: Math.max(meta.cursor, res.cursor), lastSyncAt: now },
+      'meta',
+    );
     await tx.done;
     return { applied, acked, refused, conflicts, rejected: res.rejected, changed };
   }
