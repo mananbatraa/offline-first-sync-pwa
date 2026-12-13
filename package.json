@@ -22,7 +22,8 @@
     "lint": "eslint .",
     "typecheck": "npm run typecheck --workspaces && tsc -p tsconfig.e2e.json",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "bench": "node scripts/bench.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
