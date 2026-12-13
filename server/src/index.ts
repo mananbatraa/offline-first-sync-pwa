@@ -1,0 +1,6 @@
+export { createApp, type App } from './app.ts';
+export { loadConfig, ConfigError, type Config } from './config.ts';
+export { SqliteStore } from './store.ts';
+export { MemoryStore } from './memory-store.ts';
+export type { OpStore, PushItem, AppendResult, Refusal, StoreStats } from './store-types.ts';
+export { SyncService, BadRequestError } from './sync-service.ts';

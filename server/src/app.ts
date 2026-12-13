@@ -1,0 +1,240 @@
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import { DEFAULT_SPACE, docValues, SPACE_RE } from '@ofs/core';
+import type { Config } from './config.ts';
+import { PokeHub } from './hub.ts';
+import { Metrics } from './metrics.ts';
+import type { OpStore } from './store.ts';
+import { BadRequestError, SyncService } from './sync-service.ts';
+
+export interface App {
+  readonly server: Server;
+  readonly metrics: Metrics;
+  readonly hub: PokeHub;
+  listen(): Promise<AddressInfo>;
+  close(): Promise<void>;
+}
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+};
+
+export function createApp(config: Config, store: OpStore): App {
+  const metrics = new Metrics();
+  const service = new SyncService(store, { maxClockSkewMs: config.maxClockSkewMs });
+  const hub = new PokeHub((space) => store.head(space), metrics, config.heartbeatMs);
+  const staticRoot = config.staticDir ? resolve(config.staticDir) : '';
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const path = url.pathname;
+
+    if (path === '/api/sync') {
+      if (req.method !== 'POST') throw new HttpError(405, 'use POST');
+      if (!(req.headers['content-type'] ?? '').startsWith('application/json')) {
+        throw new HttpError(415, 'content-type must be application/json');
+      }
+      const started = performance.now();
+      const body = await readJson(req, config.maxBodyBytes);
+      let outcome;
+      try {
+        outcome = service.sync(body);
+      } catch (err) {
+        if (err instanceof BadRequestError) {
+          metrics.syncRequests.inc({ result: 'bad_request' });
+          throw new HttpError(400, err.message);
+        }
+        throw err;
+      }
+      const { response } = outcome;
+      metrics.syncRequests.inc({ result: 'ok' });
+      metrics.opsAppended.inc({}, outcome.appended);
+      metrics.opsDuplicate.inc({}, outcome.duplicates);
+      metrics.opsRejected.inc({}, response.rejected.length);
+      metrics.opsServed.inc({}, response.ops.length);
+      metrics.syncDuration.observe((performance.now() - started) / 1000);
+      if (outcome.appended > 0) hub.poke(outcome.space, response.head);
+      return sendJson(res, 200, response);
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method not allowed');
+
+    if (path === '/healthz') return sendJson(res, 200, { status: 'ok' });
+
+    if (path === '/metrics') {
+      const s = store.stats();
+      const text = metrics.render({
+        ofs_log_entries: { help: 'Operations stored in the log (all spaces).', value: s.ops },
+        ofs_replicas: { help: 'Replicas (devices) that have pushed at least once.', value: s.replicas },
+        ofs_documents: { help: 'Materialized documents.', value: s.docs },
+        ofs_ops_rejected_stored: { help: 'Refused operations kept for inspection.', value: s.rejected },
+        ofs_ws_clients: { help: 'Open WebSocket connections.', value: hub.clientCount },
+      });
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(text);
+      return;
+    }
+
+    if (path === '/api/docs') {
+      const space = spaceParam(url);
+      const collection = url.searchParams.get('collection') || 'tasks';
+      const docs = store.docs(space, collection).map((d) => ({ id: d.id, values: docValues(d), fields: d.fields }));
+      return sendJson(res, 200, { space, collection, head: store.head(space), docs });
+    }
+
+    if (path === '/api/stats') {
+      const space = spaceParam(url);
+      return sendJson(res, 200, { space, head: store.head(space), wsClients: hub.clientCount, store: store.stats() });
+    }
+
+    if (path.startsWith('/api/')) throw new HttpError(404, 'not found');
+    if (!staticRoot) throw new HttpError(404, 'not found');
+    return serveStatic(staticRoot, path, req, res);
+  }
+
+  const server = createServer((req, res) => {
+    const started = Date.now();
+    handle(req, res)
+      .catch((err: unknown) => {
+        if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
+        console.error('request failed', req.method, req.url, err);
+        metrics.syncRequests.inc({ result: 'error' });
+        if (!res.headersSent) sendJson(res, 500, { error: 'internal error' });
+        else res.destroy();
+      })
+      .finally(() => {
+        if (config.logRequests) {
+          console.log(`${req.method} ${req.url} ${res.statusCode} ${Date.now() - started}ms`);
+        }
+      });
+  });
+  server.on('upgrade', (req, socket, head) => {
+    if (!hub.handleUpgrade(req, socket, head)) socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+  });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+
+  return {
+    server,
+    metrics,
+    hub,
+    listen: () =>
+      new Promise((resolveListen, reject) => {
+        server.once('error', reject);
+        server.listen(config.port, config.host, () => resolveListen(server.address() as AddressInfo));
+      }),
+    close: () =>
+      new Promise((resolveClose) => {
+        hub.close();
+        server.closeAllConnections();
+        server.close(() => resolveClose());
+      }),
+  };
+}
+
+function spaceParam(url: URL): string {
+  const space = url.searchParams.get('space') || DEFAULT_SPACE;
+  if (!SPACE_RE.test(space)) throw new HttpError(400, 'invalid space id');
+  return space;
+}
+
+async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
+  const declared = Number(req.headers['content-length'] ?? 0);
+  if (declared > limit) throw new HttpError(413, `body larger than ${limit} bytes`);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > limit) throw new HttpError(413, `body larger than ${limit} bytes`);
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'body is not valid JSON');
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(text),
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+async function serveStatic(root: string, urlPath: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  let rel: string;
+  try {
+    rel = decodeURIComponent(urlPath);
+  } catch {
+    throw new HttpError(400, 'bad path');
+  }
+  if (rel.includes('\0')) throw new HttpError(400, 'bad path');
+  let file = normalize(join(root, rel));
+  if (file !== root && !file.startsWith(root + sep)) throw new HttpError(404, 'not found');
+
+  let info = await stat(file).catch(() => null);
+  if (info?.isDirectory()) {
+    file = join(file, 'index.html');
+    info = await stat(file).catch(() => null);
+  }
+  if (!info?.isFile()) {
+    // Client-side routes fall back to the app shell; missing assets are 404s.
+    if (extname(rel) !== '' && extname(rel) !== '.html') throw new HttpError(404, 'not found');
+    file = join(root, 'index.html');
+    info = await stat(file).catch(() => null);
+    if (!info?.isFile()) throw new HttpError(404, 'not found');
+  }
+
+  const ext = extname(file);
+  const hashed = file.startsWith(join(root, 'assets') + sep);
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'Content-Type': CONTENT_TYPES[ext] ?? 'application/octet-stream',
+    'Content-Length': info.size,
+    // Hashed build assets never change; everything else (index.html, sw.js,
+    // the manifest) must be revalidated so a new deploy is picked up.
+    'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ...(file.endsWith(`${sep}sw.js`) ? { 'Service-Worker-Allowed': '/' } : {}),
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  await new Promise<void>((resolveStream, reject) => {
+    createReadStream(file).on('error', reject).on('end', resolveStream).pipe(res);
+  });
+}
