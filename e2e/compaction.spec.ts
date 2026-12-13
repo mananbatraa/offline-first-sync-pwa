@@ -21,7 +21,8 @@ test('a new device bootstraps from the compacted snapshot', async ({ browser, sp
   const laptop = await device(browser, space);
   for (const title of ['Alpha', 'Beta', 'Gamma']) await addTask(laptop, title);
   await task(laptop, 'Beta').getByTestId('task-done').check();
-  await expectSynced(laptop);
+  // The checkbox is optimistic: wait until the write has reached the server.
+  await expect.poll(async () => (await serverDocs(request, space)).find((d) => d.title === 'Beta')?.done).toBe(true);
   expect(await compact(request, space)).toBe(4);
 
   const phone = await device(browser, space);
