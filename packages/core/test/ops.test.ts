@@ -5,13 +5,14 @@ import {
   applyOp,
   docValues,
   jsonEqual,
+  mergeDocState,
   opId,
   type Conflict,
   type DocState,
   type JsonValue,
   type Op,
 } from '../src/ops.ts';
-import { vvSet, type VersionVector } from '../src/version-vector.ts';
+import { vvMerge, vvSet, type VersionVector } from '../src/version-vector.ts';
 
 function op(
   replica: string,
@@ -285,5 +286,176 @@ describe('convergence', () => {
     expect(docValues(a.docs.get('t1')!).title).toBe('two');
     expect(a.conflicts).toEqual([]);
     expect(b.conflicts).toEqual([]);
+  });
+});
+
+/** Server-side compaction in the simulator: fold log[0, upTo) into snapshot docs. */
+interface SimSnapshot {
+  at: number;
+  vv: VersionVector;
+  docs: Map<string, DocState>;
+}
+
+function foldInto(snap: SimSnapshot, log: Op[], upTo: number): void {
+  for (; snap.at < upTo; snap.at++) {
+    const o = log[snap.at]!;
+    snap.docs.set(o.docId, applyOp(snap.docs.get(o.docId), o).doc);
+    snap.vv = vvSet(snap.vv, o.replica, o.seq);
+  }
+}
+
+/** Like `sync`, but a replica behind the snapshot bootstraps from it first. */
+function syncCompacted(r: SimReplica, log: Op[], snap: SimSnapshot, now: number): void {
+  for (const o of r.outbox) if (!log.some((l) => l.id === o.id)) log.push(o);
+  r.outbox = [];
+  if (r.cursor < snap.at) {
+    for (const incoming of snap.docs.values()) {
+      const res = mergeDocState(r.docs.get(incoming.id), incoming, r.vv, snap.vv);
+      r.docs.set(incoming.id, res.doc);
+      r.conflicts.push(...res.conflicts);
+      for (const f of Object.values(incoming.fields)) r.clock = receive(r.clock, decodeHlc(f.hlc), now);
+    }
+    r.vv = vvMerge(r.vv, snap.vv);
+    r.cursor = snap.at;
+  }
+  for (; r.cursor < log.length; r.cursor++) {
+    const o = log[r.cursor]!;
+    if (o.replica === r.id || (r.vv[o.replica] ?? 0) >= o.seq) continue;
+    r.clock = receive(r.clock, decodeHlc(o.hlc), now);
+    r.vv = vvSet(r.vv, o.replica, o.seq);
+    apply(r, o);
+  }
+}
+
+describe('mergeDocState', () => {
+  const field = (value: JsonValue, wall: number, replica: string, seq: number) => ({
+    value,
+    hlc: encodeHlc({ wall, counter: 0, node: replica }),
+    replica,
+    seq,
+  });
+  const doc = (fields: DocState['fields']): DocState => ({ collection: 'tasks', id: 't1', fields });
+
+  it('adds missing fields and keeps the larger timestamp per field', () => {
+    const local = doc({ title: field('mine', 5, 'a', 2), done: field(false, 1, 'a', 1) });
+    const incoming = doc({
+      title: field('old', 3, 'b', 1),
+      done: field(true, 4, 'b', 2),
+      priority: field('high', 4, 'b', 2),
+    });
+    const r = mergeDocState(local, incoming, { a: 2, b: 2 }, { a: 2, b: 2 });
+    expect(docValues(r.doc)).toEqual({ title: 'mine', done: true, priority: 'high' });
+    expect([...r.changed].sort()).toEqual(['done', 'priority']);
+    expect(r.conflicts).toEqual([]);
+  });
+
+  it('reports a pending local write the snapshot overwrites as a conflict', () => {
+    const local = doc({ title: field('pending', 2, 'a', 3) });
+    const incoming = doc({ title: field('theirs', 9, 'b', 4) });
+    const r = mergeDocState(local, incoming, { a: 3 }, { a: 2, b: 4 });
+    expect(docValues(r.doc).title).toBe('theirs');
+    expect(r.conflicts).toMatchObject([{ field: 'title', kept: { value: 'theirs' }, discarded: { value: 'pending' } }]);
+  });
+
+  it('reports a snapshot write the local value beats when the local side had not seen it', () => {
+    const local = doc({ title: field('newer', 9, 'a', 3) });
+    const incoming = doc({ title: field('unseen', 4, 'b', 1) });
+    expect(mergeDocState(local, incoming, { a: 3 }, { b: 1 }).conflicts).toMatchObject([
+      { kept: { value: 'newer' }, discarded: { value: 'unseen' } },
+    ]);
+    // Seen already: an ordinary overwrite, not a conflict.
+    expect(mergeDocState(local, incoming, { a: 3, b: 1 }, { b: 1 }).conflicts).toEqual([]);
+  });
+
+  it('is idempotent and refuses a different document', () => {
+    const incoming = doc({ title: field('x', 1, 'b', 1) });
+    const once = mergeDocState(undefined, incoming, {}, { b: 1 }).doc;
+    const twice = mergeDocState(once, incoming, {}, { b: 1 });
+    expect(twice.doc).toEqual(once);
+    expect(twice.changed).toEqual([]);
+    expect(() => mergeDocState({ ...once, id: 't2' }, incoming, {}, {})).toThrow(/cannot merge/);
+  });
+
+  it('a snapshot of a log prefix plus the remaining ops equals applying every op', () => {
+    const anyLog = fc.array(
+      fc.record({
+        replica: fc.constantFrom('a', 'b', 'c'),
+        wall: fc.integer({ min: 0, max: 20 }),
+        fields: fc.dictionary(fc.constantFrom('title', 'done'), fc.integer({ min: 0, max: 3 }), { minKeys: 1 }),
+      }),
+      { maxLength: 20 },
+    );
+    fc.assert(
+      fc.property(anyLog, fc.nat(), (writes, cut) => {
+        const seqs: Record<string, number> = {};
+        const ops = writes.map((w) => {
+          seqs[w.replica] = (seqs[w.replica] ?? 0) + 1;
+          return {
+            ...op(w.replica, seqs[w.replica]!, w.wall, w.fields),
+            hlc: encodeHlc({ wall: w.wall, counter: seqs[w.replica]!, node: w.replica }),
+          };
+        });
+        const upTo = ops.length === 0 ? 0 : cut % (ops.length + 1);
+        const snap: SimSnapshot = { at: 0, vv: {}, docs: new Map() };
+        foldInto(snap, ops, upTo);
+        let doc = snap.docs.get('t1');
+        for (const o of ops.slice(upTo)) doc = applyOp(doc, o).doc;
+        expect(doc).toEqual(applyAll(ops).doc);
+      }),
+    );
+  });
+});
+
+describe('convergence with log compaction', () => {
+  const withCompact = fc.oneof(
+    action,
+    fc.record({ kind: fc.constant('compact' as const), keep: fc.integer({ min: 0, max: 3 }) }),
+  );
+
+  it('replicas behind the snapshot bootstrap from it and still converge', () => {
+    fc.assert(
+      fc.property(fc.array(withCompact, { maxLength: 60 }), (actions) => {
+        const replicas = ['r0', 'r1', 'r2'].map(newReplica);
+        const log: Op[] = [];
+        const snap: SimSnapshot = { at: 0, vv: {}, docs: new Map() };
+        for (const a of actions) {
+          if (a.kind === 'compact') {
+            foldInto(snap, log, Math.max(snap.at, log.length - a.keep));
+            continue;
+          }
+          const r = replicas[a.replica]!;
+          if (a.kind === 'write') localWrite(r, a.clock, a.doc, a.fields);
+          else syncCompacted(r, log, snap, a.clock);
+        }
+        for (let round = 0; round < 2; round++) for (const r of replicas) syncCompacted(r, log, snap, 100);
+
+        const server = new Map<string, DocState>();
+        for (const o of log) server.set(o.docId, applyOp(server.get(o.docId), o).doc);
+        const expected = snapshot(server);
+        for (const r of replicas) expect(snapshot(r.docs)).toEqual(expected);
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it('a device that bootstraps from a snapshot and then edits causes no conflict elsewhere', () => {
+    const a = newReplica('a');
+    const b = newReplica('b');
+    const c = newReplica('c');
+    const log: Op[] = [];
+    const snap: SimSnapshot = { at: 0, vv: {}, docs: new Map() };
+    localWrite(a, 10, 't1', { title: 'one' });
+    syncCompacted(a, log, snap, 10);
+    syncCompacted(b, log, snap, 10);
+    foldInto(snap, log, log.length);
+    syncCompacted(c, log, snap, 11); // new device: snapshot only
+    localWrite(c, 11, 't1', { title: 'two' });
+    syncCompacted(c, log, snap, 11);
+    syncCompacted(a, log, snap, 12);
+    syncCompacted(b, log, snap, 12);
+    for (const r of [a, b, c]) {
+      expect(docValues(r.docs.get('t1')!).title).toBe('two');
+      expect(r.conflicts).toEqual([]);
+    }
   });
 });

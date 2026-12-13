@@ -136,13 +136,7 @@ function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
 }
 
 function conflict(op: Op, field: string, kept: FieldState, discarded: FieldState): Conflict {
-  return {
-    collection: op.collection,
-    docId: op.docId,
-    field,
-    kept: { value: kept.value, hlc: kept.hlc, replica: kept.replica },
-    discarded: { value: discarded.value, hlc: discarded.hlc, replica: discarded.replica },
-  };
+  return sideConflict({ collection: op.collection, docId: op.docId }, field, kept, discarded);
 }
 
 export function jsonEqual(a: JsonValue, b: JsonValue): boolean {
@@ -157,6 +151,69 @@ export function jsonEqual(a: JsonValue, b: JsonValue): boolean {
   const keys = Object.keys(ao);
   if (keys.length !== Object.keys(bo).length) return false;
   return keys.every((k) => Object.hasOwn(bo, k) && jsonEqual(ao[k]!, bo[k]!));
+}
+
+/**
+ * Merge a whole document state (from a server snapshot) into a local one: the
+ * state-based form of `applyOp`. For each field the write with the larger HLC
+ * wins, so merging is commutative, associative and idempotent, and gives the
+ * same result as applying the operations the snapshot was folded from.
+ *
+ * A snapshot carries no per-operation causal context, only the version vector
+ * of everything folded into it (`incomingVv`). An overwrite is a real conflict
+ * when the losing write was not known to the other side: a local field the
+ * snapshot does not cover (a pending or newer local write that loses), or a
+ * snapshot field the local replica has not seen (`localVv`).
+ */
+export function mergeDocState(
+  local: DocState | undefined,
+  incoming: DocState,
+  localVv: VersionVector,
+  incomingVv: VersionVector,
+): ApplyResult {
+  if (local && (local.collection !== incoming.collection || local.id !== incoming.id)) {
+    throw new Error(`cannot merge ${incoming.collection}/${incoming.id} into ${local.collection}/${local.id}`);
+  }
+  const fields: Record<string, FieldState> = { ...local?.fields };
+  const changed: string[] = [];
+  const conflicts: Conflict[] = [];
+  const meta = { collection: incoming.collection, docId: incoming.id };
+
+  for (const [field, theirs] of Object.entries(incoming.fields)) {
+    const ours = Object.hasOwn(fields, field) ? fields[field] : undefined;
+    if (!ours) {
+      setOwn(fields, field, theirs);
+      changed.push(field);
+      continue;
+    }
+    const order = compareHlc(theirs.hlc, ours.hlc);
+    if (order === 0) continue;
+    const differ = !jsonEqual(ours.value, theirs.value);
+    if (order > 0) {
+      if (differ && !vvCovers(incomingVv, ours.replica, ours.seq)) {
+        conflicts.push(sideConflict(meta, field, theirs, ours));
+      }
+      setOwn(fields, field, theirs);
+      if (differ) changed.push(field);
+    } else if (differ && !vvCovers(localVv, theirs.replica, theirs.seq)) {
+      conflicts.push(sideConflict(meta, field, ours, theirs));
+    }
+  }
+  return { doc: { collection: incoming.collection, id: incoming.id, fields }, changed, conflicts };
+}
+
+function sideConflict(
+  doc: { collection: string; docId: string },
+  field: string,
+  kept: FieldState,
+  discarded: FieldState,
+): Conflict {
+  return {
+    ...doc,
+    field,
+    kept: { value: kept.value, hlc: kept.hlc, replica: kept.replica },
+    discarded: { value: discarded.value, hlc: discarded.hlc, replica: discarded.replica },
+  };
 }
 
 /** Plain values of a document, without the per-field metadata. */

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isValidHlc, isValidNodeId } from './hlc.ts';
 import { opId, type DocState, type JsonValue, type Op } from './ops.ts';
+import type { VersionVector } from './version-vector.ts';
 import { validateFields } from './schema.ts';
 
 /**
@@ -15,12 +16,19 @@ import { validateFields } from './schema.ts';
  * GET /ws (WebSocket)  server -> client: ServerMessage
  *   A "poke" with the log head whenever new operations are appended, so open
  *   clients pull right away instead of polling.
+ *
+ * Log compaction: the server may fold the oldest part of its log into a
+ * snapshot (merged documents plus the version vector of everything folded) and
+ * delete those entries. A client whose cursor is older than the snapshot gets
+ * the snapshot instead of operations, in pages of documents; the last page moves
+ * its cursor to the snapshot position, after which it pulls operations again.
  */
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_OPS_PER_REQUEST = 500;
 export const MAX_PULL_PAGE = 1000;
 export const MAX_FIELD_BYTES = 16 * 1024;
+export const MAX_SNAPSHOT_PAGE = 500;
 
 const replicaId = z.string().refine(isValidNodeId, 'invalid replica id');
 
@@ -82,6 +90,11 @@ export const syncRequestSchema = z
       .array(z.object({ replica: z.string(), seq: z.number().int().positive() }).passthrough())
       .max(MAX_OPS_PER_REQUEST),
     limit: z.number().int().positive().max(MAX_PULL_PAGE).optional(),
+    /** Where to continue reading a snapshot (from the previous page's `next`). */
+    snapshot: z
+      .object({ at: z.number().int().nonnegative(), after: z.string().min(1).max(256) })
+      .strict()
+      .optional(),
   })
   .strict()
   .superRefine((req, ctx) => {
@@ -102,6 +115,24 @@ export interface SyncRequest {
   cursor: number;
   ops: Op[];
   limit?: number;
+  snapshot?: SnapshotCursor;
+}
+
+/** Continuation of a snapshot read: the snapshot position and the last key read. */
+export interface SnapshotCursor {
+  readonly at: number;
+  readonly after: string;
+}
+
+/** One page of the server's compacted state. */
+export interface SnapshotPage {
+  /** Log position the snapshot covers: every operation at or before it is folded in. */
+  readonly at: number;
+  /** Version vector of the folded operations. */
+  readonly vv: VersionVector;
+  readonly docs: readonly DocState[];
+  /** Pass as `snapshot.after` (with `at`) for the next page; null on the last page. */
+  readonly next: string | null;
 }
 
 /** One entry in the server log: an operation and its position. */
@@ -135,6 +166,12 @@ export interface SyncResponse {
   readonly head: number;
   /** Server wall clock, so clients can report skew. */
   readonly serverTime: number;
+  /**
+   * Present when the request cursor is older than the compacted part of the
+   * log: a page of the snapshot instead of `ops` (which is then empty). The
+   * response cursor stays put until the last page, which moves it to `at`.
+   */
+  readonly snapshot?: SnapshotPage;
 }
 
 export type ServerMessage = { type: 'hello'; head: number; protocol: number } | { type: 'poke'; head: number };
