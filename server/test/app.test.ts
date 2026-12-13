@@ -152,6 +152,69 @@ describe('HTTP app', () => {
   });
 });
 
+describe('admin compaction endpoint', () => {
+  const TOKEN = 'test-admin-token-0123456789';
+  let app: App;
+  let store: SqliteStore;
+  let base: string;
+
+  async function start(env: Record<string, string>): Promise<void> {
+    store = new SqliteStore(':memory:');
+    app = createApp(loadConfig({ PORT: '0', COMPACT_INTERVAL_MS: '0', ...env }), store);
+    base = `http://127.0.0.1:${(await app.listen()).port}`;
+  }
+  afterEach(async () => {
+    await app.close();
+    store.close();
+  });
+
+  const sync = (body: unknown) =>
+    fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then((r) => r.json() as Promise<SyncResponse>);
+
+  it('is off without ADMIN_TOKEN', async () => {
+    await start({});
+    expect((await fetch(`${base}/api/admin/compact`, { method: 'POST' })).status).toBe(404);
+  });
+
+  it('needs the bearer token, compacts, and new devices bootstrap from the snapshot', async () => {
+    await start({ ADMIN_TOKEN: TOKEN });
+    const a = new TestDevice('a');
+    await sync(
+      a.request([a.write('t1', { title: 'one' }), a.write('t2', { title: 'two' }), a.write('t1', { done: true })]),
+    );
+
+    const url = `${base}/api/admin/compact?retain=1`;
+    expect((await fetch(url, { method: 'POST' })).status).toBe(401);
+    expect((await fetch(url, { method: 'POST', headers: { authorization: 'Bearer wrong' } })).status).toBe(401);
+    expect((await fetch(url, { headers: { authorization: `Bearer ${TOKEN}` } })).status).toBe(405);
+    const bad = await fetch(`${base}/api/admin/compact?retain=-2`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(bad.status).toBe(400);
+    const ok = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(await ok.json()).toEqual({ space: 'default', at: 2, folded: 2, docs: 2 });
+
+    const b = new TestDevice('b');
+    const first = await sync(b.request([]));
+    expect(first.snapshot).toMatchObject({ at: 2, vv: { a: 2 }, next: null });
+    expect(first.cursor).toBe(2);
+    const second = await sync(b.request([], first.cursor));
+    expect(second.ops.map((e) => e.op.id)).toEqual(['a:3']);
+
+    const stats = (await (await fetch(`${base}/api/stats`)).json()) as { compactedAt: number };
+    expect(stats.compactedAt).toBe(2);
+    const metrics = await (await fetch(`${base}/metrics`)).text();
+    expect(metrics).toContain('ofs_ops_compacted_total 2');
+    expect(metrics).toContain('ofs_snapshot_docs_served_total 2');
+    expect(metrics).toContain('ofs_log_entries_compacted 2');
+  });
+});
+
 async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!cond()) {

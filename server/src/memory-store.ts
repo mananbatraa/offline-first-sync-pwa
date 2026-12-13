@@ -1,5 +1,30 @@
-import { applyOp, type DocState, type LogEntry, type Op, type RejectedOp } from '@ofs/core';
-import type { AppendResult, OpStore, PushItem, StoreStats } from './store-types.ts';
+import {
+  applyOp,
+  vvSet,
+  type DocState,
+  type LogEntry,
+  type Op,
+  type RejectedOp,
+  type SnapshotPage,
+  type VersionVector,
+} from '@ofs/core';
+import {
+  decodeSnapshotKey,
+  encodeSnapshotKey,
+  type AppendResult,
+  type CompactResult,
+  type OpStore,
+  type PushItem,
+  type SpaceInfo,
+  type StoreStats,
+} from './store-types.ts';
+
+interface Snapshot {
+  at: number;
+  vv: VersionVector;
+  docs: Map<string, DocState>; // by (collection, id) key
+  folded: number;
+}
 
 interface Space {
   log: { pos: number; op: Op }[];
@@ -7,6 +32,7 @@ interface Space {
   ops: Map<string, Op>; // by id
   rejected: Map<string, string>; // id -> reason
   docs: Map<string, DocState>;
+  snapshot: Snapshot;
 }
 
 /**
@@ -14,14 +40,21 @@ interface Space {
  * by the browser-side tests that run the real sync service in-process.
  */
 export class MemoryStore implements OpStore {
-  private readonly spaces = new Map<string, Space>();
+  private readonly bySpace = new Map<string, Space>();
   private pos = 0;
 
   private space(name: string): Space {
-    let s = this.spaces.get(name);
+    let s = this.bySpace.get(name);
     if (!s) {
-      s = { log: [], seqs: new Map(), ops: new Map(), rejected: new Map(), docs: new Map() };
-      this.spaces.set(name, s);
+      s = {
+        log: [],
+        seqs: new Map(),
+        ops: new Map(),
+        rejected: new Map(),
+        docs: new Map(),
+        snapshot: { at: 0, vv: {}, docs: new Map(), folded: 0 },
+      };
+      this.bySpace.set(name, s);
     }
     return s;
   }
@@ -43,7 +76,8 @@ export class MemoryStore implements OpStore {
       if (seq <= known) {
         const reason = space.rejected.get(id);
         if (reason !== undefined) rejected.push({ id, reason });
-        else if (item.kind === 'op' && JSON.stringify(space.ops.get(id)) !== bodies[i]) {
+        else if (item.kind === 'op' && space.ops.has(id) && JSON.stringify(space.ops.get(id)) !== bodies[i]) {
+          // (A folded, compacted operation is no longer kept; it is acknowledged.)
           rejected.push({ id, reason: 'a different operation with this sequence number was already accepted' });
         } else accepted.push(id);
         duplicates++;
@@ -88,8 +122,73 @@ export class MemoryStore implements OpStore {
     return out;
   }
 
-  head(space: string): number {
-    return this.space(space).log.at(-1)?.pos ?? 0;
+  head(name: string): number {
+    const space = this.space(name);
+    return Math.max(space.log.at(-1)?.pos ?? 0, space.snapshot.at);
+  }
+
+  compactedAt(space: string): number {
+    return this.space(space).snapshot.at;
+  }
+
+  compact(name: string, upTo: number): CompactResult {
+    const space = this.space(name);
+    const snap = space.snapshot;
+    const limit = Math.min(upTo, this.head(name));
+    let folded = 0;
+    if (limit > snap.at) {
+      const keep: typeof space.log = [];
+      for (const entry of space.log) {
+        if (entry.pos > limit) {
+          keep.push(entry);
+          continue;
+        }
+        const { op } = entry;
+        const key = encodeSnapshotKey(op.collection, op.docId);
+        snap.docs.set(key, applyOp(snap.docs.get(key), op).doc);
+        snap.vv = vvSet(snap.vv, op.replica, op.seq);
+        space.ops.delete(op.id);
+        folded++;
+      }
+      space.log = keep;
+      snap.at = limit;
+      snap.folded += folded;
+    }
+    return { space: name, at: snap.at, folded, docs: snap.docs.size };
+  }
+
+  snapshotPage(name: string, after: string | null, limit: number): SnapshotPage {
+    const snap = this.space(name).snapshot;
+    const from = after === null ? null : decodeSnapshotKey(after);
+    const sorted = [...snap.docs.values()].sort(compareDocKey);
+    const start =
+      from === null ? 0 : sorted.findIndex((d) => compareDocKey(d, { collection: from[0], id: from[1] }) > 0);
+    const rest = start < 0 ? [] : sorted.slice(start);
+    const page = rest.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      at: snap.at,
+      vv: snap.vv,
+      docs: page,
+      next: rest.length > limit && last ? encodeSnapshotKey(last.collection, last.id) : null,
+    };
+  }
+
+  spaces(): SpaceInfo[] {
+    return [...this.bySpace.keys()]
+      .sort()
+      .map((name) => ({
+        space: name,
+        ops: this.space(name).log.length,
+        head: this.head(name),
+        compactedAt: this.space(name).snapshot.at,
+      }))
+      .filter((s) => s.head > 0);
+  }
+
+  positionBefore(name: string, keep: number): number | null {
+    const log = this.space(name).log;
+    return log[log.length - 1 - keep]?.pos ?? null;
   }
 
   replicaSeq(space: string, replica: string): number {
@@ -107,16 +206,23 @@ export class MemoryStore implements OpStore {
     let replicas = 0;
     let docs = 0;
     let rejected = 0;
-    for (const s of this.spaces.values()) {
+    let compacted = 0;
+    for (const s of this.bySpace.values()) {
+      compacted += s.snapshot.folded;
       ops += s.log.length;
       replicas += s.seqs.size;
       docs += s.docs.size;
       rejected += s.rejected.size;
     }
-    return { ops, replicas, docs, rejected, head: this.pos };
+    return { ops, replicas, docs, rejected, head: this.pos, compacted };
   }
 
   close(): void {
-    this.spaces.clear();
+    this.bySpace.clear();
   }
+}
+
+function compareDocKey(a: { collection: string; id: string }, b: { collection: string; id: string }): number {
+  if (a.collection !== b.collection) return a.collection < b.collection ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }

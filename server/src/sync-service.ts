@@ -2,6 +2,7 @@ import {
   decodeHlc,
   formatZodError,
   MAX_PULL_PAGE,
+  MAX_SNAPSHOT_PAGE,
   opId,
   opSchema,
   PROTOCOL_VERSION,
@@ -26,6 +27,8 @@ export interface SyncOutcome {
   readonly response: SyncResponse;
   readonly appended: number;
   readonly duplicates: number;
+  /** Documents sent from the snapshot (0 for an ordinary pull). */
+  readonly snapshotDocs: number;
 }
 
 /**
@@ -75,6 +78,36 @@ export class SyncService {
     });
 
     const result = this.store.push(req.space, req.replica, items);
+    const base = {
+      protocol: PROTOCOL_VERSION,
+      accepted: result.accepted,
+      rejected: result.rejected,
+      repairs: result.repairs,
+      serverTime: now,
+    } as const;
+
+    if (req.cursor < this.store.compactedAt(req.space)) {
+      // The operations after this cursor were folded away: send the snapshot.
+      // A continuation for an older snapshot (compacted again meanwhile) starts over;
+      // merging is idempotent, so pages already applied do no harm.
+      const compactedAt = this.store.compactedAt(req.space);
+      const after = req.snapshot && req.snapshot.at === compactedAt ? req.snapshot.after : null;
+      const page = this.store.snapshotPage(req.space, after, MAX_SNAPSHOT_PAGE);
+      return {
+        space: req.space,
+        appended: result.appended,
+        duplicates: result.duplicates,
+        snapshotDocs: page.docs.length,
+        response: {
+          ...base,
+          ops: [],
+          cursor: page.next === null ? page.at : req.cursor,
+          head: this.store.head(req.space),
+          snapshot: page,
+        },
+      };
+    }
+
     const limit = req.limit ?? MAX_PULL_PAGE;
     const ops = this.store.since(req.space, req.cursor, req.replica, limit);
     const head = this.store.head(req.space);
@@ -86,16 +119,8 @@ export class SyncService {
       space: req.space,
       appended: result.appended,
       duplicates: result.duplicates,
-      response: {
-        protocol: PROTOCOL_VERSION,
-        accepted: result.accepted,
-        rejected: result.rejected,
-        repairs: result.repairs,
-        ops,
-        cursor,
-        head,
-        serverTime: now,
-      },
+      snapshotDocs: 0,
+      response: { ...base, ops, cursor, head },
     };
   }
 }

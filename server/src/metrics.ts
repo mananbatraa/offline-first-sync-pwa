@@ -65,6 +65,12 @@ export class Metrics {
   readonly opsDuplicate = new Counter('ofs_ops_duplicate_total', 'Pushed operations the server already had (retries).');
   readonly opsRejected = new Counter('ofs_ops_rejected_total', 'Pushed operations refused (invalid or clock skew).');
   readonly opsServed = new Counter('ofs_ops_served_total', 'Operations sent to clients in pull responses.');
+  readonly snapshotDocsServed = new Counter(
+    'ofs_snapshot_docs_served_total',
+    'Documents sent from log snapshots to clients whose cursor was compacted away.',
+  );
+  readonly compactions = new Counter('ofs_compactions_total', 'Log compactions by result (ok, error).');
+  readonly opsCompacted = new Counter('ofs_ops_compacted_total', 'Operations folded into snapshots and deleted.');
   readonly wsPokes = new Counter('ofs_ws_pokes_total', 'Poke messages sent to WebSocket clients.');
   readonly syncDuration = new Histogram(
     'ofs_sync_request_duration_seconds',
@@ -79,6 +85,9 @@ export class Metrics {
       this.opsDuplicate,
       this.opsRejected,
       this.opsServed,
+      this.snapshotDocsServed,
+      this.compactions,
+      this.opsCompacted,
       this.wsPokes,
       this.syncDuration,
     ].map((m) => m.render());

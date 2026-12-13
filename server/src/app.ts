@@ -1,9 +1,11 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { DEFAULT_SPACE, docValues, SPACE_RE } from '@ofs/core';
+import { Compactor } from './compaction.ts';
 import type { Config } from './config.ts';
 import { PokeHub } from './hub.ts';
 import { Metrics } from './metrics.ts';
@@ -14,6 +16,7 @@ export interface App {
   readonly server: Server;
   readonly metrics: Metrics;
   readonly hub: PokeHub;
+  readonly compactor: Compactor;
   listen(): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -53,6 +56,22 @@ export function createApp(config: Config, store: OpStore): App {
   const service = new SyncService(store, { maxClockSkewMs: config.maxClockSkewMs });
   const hub = new PokeHub((space) => store.head(space), metrics, config.heartbeatMs);
   const staticRoot = config.staticDir ? resolve(config.staticDir) : '';
+  const compactor = new Compactor(
+    store,
+    { retainOps: config.compactRetainOps, minOps: config.compactMinOps },
+    (results, error) => {
+      if (error) {
+        metrics.compactions.inc({ result: 'error' });
+        console.error('log compaction failed', error);
+        return;
+      }
+      for (const r of results) {
+        metrics.compactions.inc({ result: 'ok' });
+        metrics.opsCompacted.inc({}, r.folded);
+        console.log(`compacted space ${r.space}: folded ${r.folded} ops up to ${r.at} (${r.docs} docs in snapshot)`);
+      }
+    },
+  );
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -81,9 +100,28 @@ export function createApp(config: Config, store: OpStore): App {
       metrics.opsDuplicate.inc({}, outcome.duplicates);
       metrics.opsRejected.inc({}, response.rejected.length);
       metrics.opsServed.inc({}, response.ops.length);
+      metrics.snapshotDocsServed.inc({}, outcome.snapshotDocs);
       metrics.syncDuration.observe((performance.now() - started) / 1000);
       if (outcome.appended > 0) hub.poke(outcome.space, response.head);
       return sendJson(res, 200, response);
+    }
+
+    if (path === '/api/admin/compact') {
+      if (!config.adminToken) throw new HttpError(404, 'not found');
+      if (req.method !== 'POST') throw new HttpError(405, 'use POST');
+      if (!bearerMatches(req.headers.authorization, config.adminToken)) throw new HttpError(401, 'unauthorized');
+      // Explicit compaction: `retain` (default 0) newest operations stay in the log.
+      const retainRaw = url.searchParams.get('retain') ?? '0';
+      const retain = Number(retainRaw);
+      if (!Number.isInteger(retain) || retain < 0) throw new HttpError(400, 'retain must be a non-negative integer');
+      const space = spaceParam(url);
+      const upTo = store.positionBefore(space, retain);
+      const result = upTo === null ? null : store.compact(space, upTo);
+      if (result && result.folded > 0) {
+        metrics.compactions.inc({ result: 'ok' });
+        metrics.opsCompacted.inc({}, result.folded);
+      }
+      return sendJson(res, 200, result ?? { space, at: store.compactedAt(space), folded: 0, docs: 0 });
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method not allowed');
@@ -98,6 +136,10 @@ export function createApp(config: Config, store: OpStore): App {
         ofs_documents: { help: 'Materialized documents.', value: s.docs },
         ofs_ops_rejected_stored: { help: 'Refused operations kept for inspection.', value: s.rejected },
         ofs_ws_clients: { help: 'Open WebSocket connections.', value: hub.clientCount },
+        ofs_log_entries_compacted: {
+          help: 'Operations folded into snapshots so far (all spaces).',
+          value: s.compacted,
+        },
       });
       res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(text);
@@ -113,7 +155,13 @@ export function createApp(config: Config, store: OpStore): App {
 
     if (path === '/api/stats') {
       const space = spaceParam(url);
-      return sendJson(res, 200, { space, head: store.head(space), wsClients: hub.clientCount, store: store.stats() });
+      return sendJson(res, 200, {
+        space,
+        head: store.head(space),
+        compactedAt: store.compactedAt(space),
+        wsClients: hub.clientCount,
+        store: store.stats(),
+      });
     }
 
     if (path.startsWith('/api/')) throw new HttpError(404, 'not found');
@@ -147,18 +195,29 @@ export function createApp(config: Config, store: OpStore): App {
     server,
     metrics,
     hub,
+    compactor,
     listen: () =>
       new Promise((resolveListen, reject) => {
         server.once('error', reject);
-        server.listen(config.port, config.host, () => resolveListen(server.address() as AddressInfo));
+        server.listen(config.port, config.host, () => {
+          compactor.start(config.compactIntervalMs);
+          resolveListen(server.address() as AddressInfo);
+        });
       }),
     close: () =>
       new Promise((resolveClose) => {
+        compactor.stop();
         hub.close();
         server.closeAllConnections();
         server.close(() => resolveClose());
       }),
   };
+}
+
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const given = Buffer.from(header?.startsWith('Bearer ') ? header.slice(7) : '');
+  const want = Buffer.from(token);
+  return given.length === want.length && timingSafeEqual(given, want);
 }
 
 function spaceParam(url: URL): string {

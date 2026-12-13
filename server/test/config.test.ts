@@ -12,6 +12,10 @@ describe('loadConfig', () => {
       maxClockSkewMs: 300_000,
       heartbeatMs: 30_000,
       logRequests: false,
+      compactIntervalMs: 300_000,
+      compactRetainOps: 10_000,
+      compactMinOps: 1_000,
+      adminToken: '',
     });
   });
 
@@ -31,6 +35,9 @@ describe('loadConfig', () => {
     ['PORT', '70000'],
     ['MAX_BODY_BYTES', '10'],
     ['LOG_REQUESTS', 'maybe'],
+    ['COMPACT_MIN_OPS', '0'],
+    ['COMPACT_INTERVAL_MS', '-1'],
+    ['ADMIN_TOKEN', 'short'],
   ])('rejects %s=%s', (name, value) => {
     expect(() => loadConfig({ [name]: value })).toThrow(ConfigError);
   });

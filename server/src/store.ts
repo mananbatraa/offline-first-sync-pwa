@@ -1,9 +1,27 @@
 import { DatabaseSync } from 'node:sqlite';
-import { applyOp, type DocState, type LogEntry, type Op, type RejectedOp } from '@ofs/core';
+import {
+  applyOp,
+  vvSet,
+  type DocState,
+  type LogEntry,
+  type Op,
+  type RejectedOp,
+  type SnapshotPage,
+  type VersionVector,
+} from '@ofs/core';
 
-import type { AppendResult, OpStore, PushItem, StoreStats } from './store-types.ts';
+import {
+  decodeSnapshotKey,
+  encodeSnapshotKey,
+  type AppendResult,
+  type CompactResult,
+  type OpStore,
+  type PushItem,
+  type SpaceInfo,
+  type StoreStats,
+} from './store-types.ts';
 
-export type { AppendResult, OpStore, PushItem, Refusal, StoreStats } from './store-types.ts';
+export type { AppendResult, CompactResult, OpStore, PushItem, Refusal, SpaceInfo, StoreStats } from './store-types.ts';
 
 const MAX_SQLITE_VARS = 500;
 
@@ -59,6 +77,21 @@ export class SqliteStore implements OpStore {
         state      TEXT NOT NULL,
         PRIMARY KEY (space, collection, id)
       ) STRICT;
+      -- Compacted log prefix: documents as of position \`at\` and the version
+      -- vector of every operation folded into them.
+      CREATE TABLE IF NOT EXISTS snapshots (
+        space  TEXT    PRIMARY KEY,
+        at     INTEGER NOT NULL,
+        vv     TEXT    NOT NULL,
+        folded INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS snapshot_docs (
+        space      TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        id         TEXT NOT NULL,
+        state      TEXT NOT NULL,
+        PRIMARY KEY (space, collection, id)
+      ) STRICT;
     `);
   }
 
@@ -101,6 +134,8 @@ export class SqliteStore implements OpStore {
           const prev = getRejected.get(space, replica, seq) as { reason: string } | undefined;
           if (prev) rejected.push({ id, reason: prev.reason });
           else {
+            // A folded (compacted) operation is gone from the log; its sequence
+            // number is still known, so acknowledge it.
             const stored = getOp.get(space, replica, seq) as { body: string } | undefined;
             if (item.kind === 'op' && stored && stored.body !== JSON.stringify(item.op)) {
               rejected.push({ id, reason: 'a different operation with this sequence number was already accepted' });
@@ -158,10 +193,125 @@ export class SqliteStore implements OpStore {
   }
 
   head(space: string): number {
-    const row = this.db.prepare('SELECT MAX(pos) AS head FROM ops WHERE space = ?').get(space) as {
-      head: number | null;
-    };
-    return row.head ?? 0;
+    const row = this.db
+      .prepare(
+        `SELECT MAX(COALESCE((SELECT MAX(pos) FROM ops WHERE space = ?1), 0),
+                    COALESCE((SELECT at FROM snapshots WHERE space = ?1), 0)) AS head`,
+      )
+      .get(space) as { head: number };
+    return row.head;
+  }
+
+  compactedAt(space: string): number {
+    const row = this.db.prepare('SELECT at FROM snapshots WHERE space = ?').get(space) as { at: number } | undefined;
+    return row?.at ?? 0;
+  }
+
+  compact(space: string, upTo: number): CompactResult {
+    const getSnap = this.db.prepare('SELECT at, vv, folded FROM snapshots WHERE space = ?');
+    const putSnap = this.db.prepare(
+      `INSERT INTO snapshots (space, at, vv, folded) VALUES (?, ?, ?, ?)
+       ON CONFLICT (space) DO UPDATE SET at = excluded.at, vv = excluded.vv, folded = excluded.folded`,
+    );
+    const getDoc = this.db.prepare('SELECT state FROM snapshot_docs WHERE space = ? AND collection = ? AND id = ?');
+    const putDoc = this.db.prepare(
+      `INSERT INTO snapshot_docs (space, collection, id, state) VALUES (?, ?, ?, ?)
+       ON CONFLICT (space, collection, id) DO UPDATE SET state = excluded.state`,
+    );
+    const countDocs = this.db.prepare('SELECT COUNT(*) AS n FROM snapshot_docs WHERE space = ?');
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const snap = getSnap.get(space) as { at: number; vv: string; folded: number } | undefined;
+      const prevAt = snap?.at ?? 0;
+      const limit = Math.min(upTo, this.head(space));
+      let folded = 0;
+      let at = prevAt;
+      if (limit > prevAt) {
+        let vv = (snap ? JSON.parse(snap.vv) : {}) as VersionVector;
+        const docs = new Map<string, DocState>();
+        const rows = this.db
+          .prepare('SELECT body FROM ops WHERE space = ? AND pos <= ? ORDER BY pos')
+          .all(space, limit) as { body: string }[];
+        for (const { body } of rows) {
+          const op = JSON.parse(body) as Op;
+          const key = encodeSnapshotKey(op.collection, op.docId);
+          let cur = docs.get(key);
+          if (!cur) {
+            const row = getDoc.get(space, op.collection, op.docId) as { state: string } | undefined;
+            cur = row ? (JSON.parse(row.state) as DocState) : undefined;
+          }
+          docs.set(key, applyOp(cur, op).doc);
+          vv = vvSet(vv, op.replica, op.seq);
+        }
+        for (const doc of docs.values()) putDoc.run(space, doc.collection, doc.id, JSON.stringify(doc));
+        this.db.prepare('DELETE FROM ops WHERE space = ? AND pos <= ?').run(space, limit);
+        folded = rows.length;
+        at = limit;
+        putSnap.run(space, at, JSON.stringify(vv), (snap?.folded ?? 0) + folded);
+      }
+      const docCount = (countDocs.get(space) as { n: number }).n;
+      this.db.exec('COMMIT');
+      return { space, at, folded, docs: docCount };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  snapshotPage(space: string, after: string | null, limit: number): SnapshotPage {
+    // One read transaction, so the page and the snapshot header agree.
+    this.db.exec('BEGIN');
+    try {
+      const snap = this.db.prepare('SELECT at, vv FROM snapshots WHERE space = ?').get(space) as
+        { at: number; vv: string } | undefined;
+      const from = after === null ? null : decodeSnapshotKey(after);
+      const rows = (
+        from === null
+          ? this.db
+              .prepare(
+                'SELECT collection, id, state FROM snapshot_docs WHERE space = ? ORDER BY collection, id LIMIT ?',
+              )
+              .all(space, limit + 1)
+          : this.db
+              .prepare(
+                `SELECT collection, id, state FROM snapshot_docs
+                 WHERE space = ? AND (collection, id) > (?, ?) ORDER BY collection, id LIMIT ?`,
+              )
+              .all(space, from[0], from[1], limit + 1)
+      ) as { collection: string; id: string; state: string }[];
+      this.db.exec('COMMIT');
+      const page = rows.slice(0, limit);
+      const last = page.at(-1);
+      return {
+        at: snap?.at ?? 0,
+        vv: snap ? (JSON.parse(snap.vv) as VersionVector) : {},
+        docs: page.map((r) => JSON.parse(r.state) as DocState),
+        next: rows.length > limit && last ? encodeSnapshotKey(last.collection, last.id) : null,
+      };
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  spaces(): SpaceInfo[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.space AS space,
+                (SELECT COUNT(*) FROM ops o WHERE o.space = s.space) AS ops,
+                COALESCE((SELECT at FROM snapshots n WHERE n.space = s.space), 0) AS compactedAt
+         FROM (SELECT DISTINCT space FROM ops UNION SELECT space FROM snapshots) s ORDER BY s.space`,
+      )
+      .all() as { space: string; ops: number; compactedAt: number }[];
+    return rows.map((r) => ({ ...r, head: this.head(r.space) }));
+  }
+
+  positionBefore(space: string, keep: number): number | null {
+    const row = this.db
+      .prepare('SELECT pos FROM ops WHERE space = ? ORDER BY pos DESC LIMIT 1 OFFSET ?')
+      .get(space, keep) as { pos: number } | undefined;
+    return row?.pos ?? null;
   }
 
   replicaSeq(space: string, replica: string): number {
@@ -184,7 +334,10 @@ export class SqliteStore implements OpStore {
       replicas: one('SELECT COUNT(*) AS n FROM replicas'),
       docs: one('SELECT COUNT(*) AS n FROM docs'),
       rejected: one('SELECT COUNT(*) AS n FROM rejected'),
-      head: one('SELECT MAX(pos) AS n FROM ops'),
+      head: one(
+        'SELECT MAX(COALESCE((SELECT MAX(pos) FROM ops), 0), COALESCE((SELECT MAX(at) FROM snapshots), 0)) AS n',
+      ),
+      compacted: one('SELECT SUM(folded) AS n FROM snapshots'),
     };
   }
 

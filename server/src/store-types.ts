@@ -1,4 +1,4 @@
-import type { DocState, LogEntry, Op, RejectedOp } from '@ofs/core';
+import type { DocState, LogEntry, Op, RejectedOp, SnapshotPage } from '@ofs/core';
 
 /** An operation the sync service has decided to refuse, with its reason. */
 export interface Refusal {
@@ -29,6 +29,44 @@ export interface StoreStats {
   readonly docs: number;
   readonly rejected: number;
   readonly head: number;
+  /** Operations folded into snapshots and deleted from the log (all spaces). */
+  readonly compacted: number;
+}
+
+export interface SpaceInfo {
+  readonly space: string;
+  /** Operations still in the log. */
+  readonly ops: number;
+  readonly head: number;
+  /** Snapshot position: operations at or before it are no longer in the log. */
+  readonly compactedAt: number;
+}
+
+export interface CompactResult {
+  readonly space: string;
+  /** New snapshot position (unchanged when there was nothing to fold). */
+  readonly at: number;
+  /** Operations folded into the snapshot and deleted. */
+  readonly folded: number;
+  /** Documents in the snapshot. */
+  readonly docs: number;
+}
+
+/** Opaque snapshot page key: the (collection, id) of the last document returned. */
+export function encodeSnapshotKey(collection: string, id: string): string {
+  return JSON.stringify([collection, id]);
+}
+
+export function decodeSnapshotKey(key: string): [string, string] | null {
+  try {
+    const v: unknown = JSON.parse(key);
+    if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && typeof v[1] === 'string') {
+      return [v[0], v[1]];
+    }
+  } catch {
+    // fall through
+  }
+  return null;
 }
 
 /**
@@ -49,5 +87,19 @@ export interface OpStore {
   replicaSeq(space: string, replica: string): number;
   docs(space: string, collection: string): DocState[];
   stats(): StoreStats;
+  /**
+   * Fold every operation of `space` at or before `upTo` (clamped to the head)
+   * into the space's snapshot and delete them from the log, in one transaction.
+   * Sequence numbers stay known, so a retried push of a folded operation is
+   * still acknowledged as a duplicate.
+   */
+  compact(space: string, upTo: number): CompactResult;
+  compactedAt(space: string): number;
+  /** A page of the snapshot, ordered by (collection, id), after key `after`. */
+  snapshotPage(space: string, after: string | null, limit: number): SnapshotPage;
+  /** Every space with operations or a snapshot. */
+  spaces(): SpaceInfo[];
+  /** Position of the newest operation older than the `keep` newest ones, if any. */
+  positionBefore(space: string, keep: number): number | null;
   close(): void;
 }

@@ -10,6 +10,14 @@ export interface Config {
   /** WebSocket heartbeat interval; dead sockets are dropped after one missed pong. */
   readonly heartbeatMs: number;
   readonly logRequests: boolean;
+  /** How often to compact the log (ms); 0 turns the background job off. */
+  readonly compactIntervalMs: number;
+  /** Newest operations per space that compaction always leaves in the log. */
+  readonly compactRetainOps: number;
+  /** Only compact a space once at least this many operations can be folded. */
+  readonly compactMinOps: number;
+  /** Bearer token for POST /api/admin/compact; empty disables the endpoint. */
+  readonly adminToken: string;
 }
 
 export class ConfigError extends Error {
@@ -44,5 +52,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxClockSkewMs: int(env, 'MAX_CLOCK_SKEW_MS', 5 * 60 * 1000, 0, 7 * 24 * 3600 * 1000),
     heartbeatMs: int(env, 'WS_HEARTBEAT_MS', 30_000, 100, 600_000),
     logRequests: bool(env, 'LOG_REQUESTS', false),
+    compactIntervalMs: int(env, 'COMPACT_INTERVAL_MS', 5 * 60 * 1000, 0, 24 * 3600 * 1000),
+    compactRetainOps: int(env, 'COMPACT_RETAIN_OPS', 10_000, 0, 100_000_000),
+    compactMinOps: int(env, 'COMPACT_MIN_OPS', 1_000, 1, 100_000_000),
+    adminToken: adminToken(env),
   };
+}
+
+function adminToken(env: NodeJS.ProcessEnv): string {
+  const token = env.ADMIN_TOKEN ?? '';
+  if (token !== '' && token.length < 16) throw new ConfigError('ADMIN_TOKEN must be at least 16 characters');
+  return token;
 }

@@ -87,4 +87,77 @@ describe('SyncService', () => {
     expect(store.head('team-1')).toBe(1);
     expect(store.head('default')).toBe(0);
   });
+
+  describe('after log compaction', () => {
+    it('sends the snapshot in pages to a cursor behind it, then resumes the log', () => {
+      const a = new TestDevice('a', () => NOW);
+      const writes = Array.from({ length: 600 }, (_, i) =>
+        a.write(`t${String(i).padStart(3, '0')}`, { title: `#${i}` }),
+      );
+      service.sync(a.request(writes.slice(0, 500)));
+      service.sync(a.request(writes.slice(500)));
+      store.compact('default', 590);
+      const late = a.write('t999', { title: 'late' });
+      service.sync(a.request([late], 600));
+
+      const b = new TestDevice('b', () => NOW);
+      const p1 = service.sync(b.request([])).response;
+      expect(p1.ops).toEqual([]);
+      expect(p1.snapshot).toMatchObject({ at: 590, vv: { a: 590 } });
+      expect(p1.snapshot!.docs).toHaveLength(500);
+      expect(p1.snapshot!.next).not.toBeNull();
+      expect(p1.cursor).toBe(0); // not done yet
+      expect(p1.cursor < p1.head).toBe(true);
+
+      const p2 = service.sync(b.request([], p1.cursor, { snapshot: { at: 590, after: p1.snapshot!.next } })).response;
+      expect(p2.snapshot!.docs).toHaveLength(90);
+      expect(p2.snapshot!.next).toBeNull();
+      expect(p2.cursor).toBe(590);
+
+      const p3 = service.sync(b.request([], p2.cursor)).response;
+      expect(p3.snapshot).toBeUndefined();
+      expect(p3.ops.map((e) => e.op.id)).toEqual(Array.from({ length: 11 }, (_, i) => `a:${591 + i}`));
+      expect(p3.cursor).toBe(p3.head);
+    });
+
+    it('restarts a snapshot read when the server compacted again meanwhile', () => {
+      const a = new TestDevice('a', () => NOW);
+      service.sync(a.request([a.write('t1', { title: '1' }), a.write('t2', { title: '2' })]));
+      store.compact('default', 1);
+      service.sync(a.request([a.write('t3', { title: '3' })], 2));
+      store.compact('default', 3);
+      const b = new TestDevice('b', () => NOW);
+      const r = service.sync(b.request([], 0, { snapshot: { at: 1, after: '["tasks","t1"]' } })).response;
+      expect(r.snapshot!.at).toBe(3);
+      expect(r.snapshot!.docs.map((d) => d.id)).toEqual(['t1', 't2', 't3']);
+      expect(r.cursor).toBe(3);
+    });
+
+    it('a cursor at or after the snapshot pulls operations as usual', () => {
+      const a = new TestDevice('a', () => NOW);
+      service.sync(a.request([a.write('t1', { title: '1' }), a.write('t2', { title: '2' })]));
+      store.compact('default', 2);
+      const b = new TestDevice('b', () => NOW);
+      expect(service.sync(b.request([], 2)).response).toMatchObject({ ops: [], cursor: 2, head: 2 });
+      expect(service.sync(b.request([], 2)).response.snapshot).toBeUndefined();
+    });
+
+    it('still accepts the caller`s push in the same request', () => {
+      const a = new TestDevice('a', () => NOW);
+      service.sync(a.request([a.write('t1', { title: '1' })]));
+      store.compact('default', 1);
+      const b = new TestDevice('b', () => NOW);
+      const out = service.sync(b.request([b.write('t2', { title: 'b' })]));
+      expect(out.response.accepted).toEqual(['b:1']);
+      expect(out.response.snapshot!.docs.map(docValues)).toEqual([{ title: '1' }]);
+      expect(out.snapshotDocs).toBe(1);
+      expect(out.appended).toBe(1);
+    });
+
+    it('rejects a malformed snapshot continuation', () => {
+      const b = new TestDevice('b', () => NOW);
+      expect(() => service.sync(b.request([], 0, { snapshot: { at: -1, after: 'x' } }))).toThrow(BadRequestError);
+      expect(() => service.sync(b.request([], 0, { snapshot: { at: 1, after: '' } }))).toThrow(BadRequestError);
+    });
+  });
 });
