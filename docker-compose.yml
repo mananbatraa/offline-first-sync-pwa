@@ -1,0 +1,15 @@
+services:
+  sync:
+    build: .
+    image: offline-first-sync-pwa:latest
+    ports:
+      - '8787:8787'
+    environment:
+      LOG_REQUESTS: 'true'
+      MAX_CLOCK_SKEW_MS: '300000'
+    volumes:
+      - sync-data:/data
+    restart: unless-stopped
+
+volumes:
+  sync-data:

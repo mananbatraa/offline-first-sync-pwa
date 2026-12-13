@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Smoke test against a running server: app shell, service worker, manifest,
+# a push + pull between two replicas, metrics and the WebSocket upgrade.
+set -euo pipefail
+BASE="${1:-http://127.0.0.1:8787}"
+pass=0
+check() { echo "ok  $1"; pass=$((pass + 1)); }
+
+curl -fsS "$BASE/healthz" | grep -q '"status":"ok"' && check healthz
+curl -fsS "$BASE/" | grep -q '<div id="root">' && check 'app shell'
+curl -fsS "$BASE/sw.js" | grep -q 'ofs-sync:' && check 'service worker'
+curl -fsS "$BASE/manifest.webmanifest" | grep -q '"display":"standalone"' && check manifest
+
+hlc=$(printf '%015d:0000:smokeA' "$(($(date +%s) * 1000))")
+push=$(curl -fsS -X POST "$BASE/api/sync" -H 'content-type: application/json' -d @- <<JSON
+{"protocol":1,"space":"smoke","replica":"smokeA","cursor":0,"ops":[{"id":"smokeA:1","replica":"smokeA","seq":1,"hlc":"$hlc","collection":"tasks","docId":"t1","fields":{"title":"smoke test","done":false},"deps":{"smokeA":0}}]}
+JSON
+)
+echo "$push" | grep -q '"accepted":\["smokeA:1"\]' && check push
+
+pull=$(curl -fsS -X POST "$BASE/api/sync" -H 'content-type: application/json' \
+  -d '{"protocol":1,"space":"smoke","replica":"smokeB","cursor":0,"ops":[]}')
+echo "$pull" | grep -q '"title":"smoke test"' && check pull
+
+retry=$(curl -fsS -X POST "$BASE/api/sync" -H 'content-type: application/json' -d @- <<JSON
+{"protocol":1,"space":"smoke","replica":"smokeA","cursor":1,"ops":[{"id":"smokeA:1","replica":"smokeA","seq":1,"hlc":"$hlc","collection":"tasks","docId":"t1","fields":{"title":"smoke test","done":false},"deps":{"smokeA":0}}]}
+JSON
+)
+echo "$retry" | grep -q '"accepted":\["smokeA:1"\]' && check 'idempotent retry'
+
+curl -fsS "$BASE/api/docs?space=smoke" | grep -q '"title":"smoke test"' && check 'materialized docs'
+curl -fsS "$BASE/metrics" | grep -q '^ofs_ops_appended_total' && check metrics
+
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  "$BASE/ws?space=smoke" || true)
+[ "$code" = "101" ] && check 'websocket upgrade'
+
+echo "$pass checks passed"
+[ "$pass" -eq 10 ]
