@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Smoke test against a running server: app shell, service worker, manifest,
 # a push + pull between two replicas, metrics and the WebSocket upgrade.
+# With ADMIN_TOKEN set (the server's token), also compacts the log and checks
+# that a new replica bootstraps from the snapshot.
 set -euo pipefail
 BASE="${1:-http://127.0.0.1:8787}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-}"
+want=10
 pass=0
 check() { echo "ok  $1"; pass=$((pass + 1)); }
 
@@ -37,5 +41,15 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
   "$BASE/ws?space=smoke" || true)
 [ "$code" = "101" ] && check 'websocket upgrade'
 
-echo "$pass checks passed"
-[ "$pass" -eq 10 ]
+if [ -n "$ADMIN_TOKEN" ]; then
+  want=$((want + 2))
+  curl -fsS -X POST "$BASE/api/admin/compact?space=smoke&retain=0" -H "authorization: Bearer $ADMIN_TOKEN" |
+    grep -q '"space":"smoke"' && check 'admin compaction'
+  boot=$(curl -fsS -X POST "$BASE/api/sync" -H 'content-type: application/json' \
+    -d '{"protocol":1,"space":"smoke","replica":"smokeC","cursor":0,"ops":[]}')
+  # (here-strings, not echo | grep -q: grep exiting early would SIGPIPE echo under pipefail)
+  grep -q '"snapshot":{"at":' <<<"$boot" && grep -q '"value":"smoke test"' <<<"$boot" && check 'snapshot bootstrap'
+fi
+
+echo "$pass/$want checks passed"
+[ "$pass" -eq "$want" ]

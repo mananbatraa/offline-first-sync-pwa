@@ -58,9 +58,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name ofs -p 8787:8787 offline-first-sync-pwa
+          docker run -d --name ofs -p 8787:8787 -e ADMIN_TOKEN=ci-admin-token-not-a-secret offline-first-sync-pwa
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 1; done
-          ./scripts/smoke.sh http://127.0.0.1:8787
+          ADMIN_TOKEN=ci-admin-token-not-a-secret ./scripts/smoke.sh http://127.0.0.1:8787
       - name: Data survives a restart (volume)
         shell: bash
         run: |
@@ -68,5 +68,8 @@ jobs:
           docker restart ofs
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 1; done
           curl -fsS 'http://127.0.0.1:8787/api/docs?space=smoke' | grep -q '"title":"smoke test"'
+          # The snapshot is durable too: a new replica still bootstraps from it.
+          curl -fsS -X POST http://127.0.0.1:8787/api/sync -H 'content-type: application/json' \
+            -d '{"protocol":1,"space":"smoke","replica":"smokeD","cursor":0,"ops":[]}' | grep -q '"snapshot":{"at":'
       - if: failure()
         run: docker logs ofs

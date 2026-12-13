@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const PORT = Number(process.env.E2E_PORT ?? 4173);
+export const E2E_ADMIN_TOKEN = 'e2e-admin-token-not-a-secret';
 
 /**
  * End-to-end tests run the production build: the sync server serves the built
@@ -30,6 +31,8 @@ export default defineConfig({
       HOST: '127.0.0.1',
       DB_PATH: ':memory:',
       STATIC_DIR: 'client/dist',
+      ADMIN_TOKEN: E2E_ADMIN_TOKEN,
+      COMPACT_INTERVAL_MS: '0',
     },
   },
 });
