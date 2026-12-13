@@ -1,0 +1,306 @@
+import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import {
+  applyOp,
+  decodeHlc,
+  encodeHlc,
+  opId,
+  receive,
+  tick,
+  vvCovers,
+  vvSet,
+  zeroHlc,
+  type Conflict,
+  type DocState,
+  type FieldState,
+  type Hlc,
+  type JsonValue,
+  type Op,
+  type RejectedOp,
+  type SyncResponse,
+  type VersionVector,
+} from '@ofs/core';
+
+/** Per-device sync state, stored as one record so it always changes atomically. */
+export interface Meta {
+  /** This device's replica id (one per browser profile and space). */
+  readonly replica: string;
+  readonly clock: Hlc;
+  /** Sequence number of the last local operation. */
+  readonly seq: number;
+  /** Operations applied, per replica (causal context of the next write). */
+  readonly vv: VersionVector;
+  /** Position in the server log up to which this device has pulled. */
+  readonly cursor: number;
+  readonly lastSyncAt: number | null;
+}
+
+export interface StoredConflict extends Conflict {
+  readonly key?: number;
+  readonly at: number;
+}
+
+export interface StoredRejection {
+  readonly key?: number;
+  readonly op: Op;
+  readonly reason: string;
+  readonly at: number;
+}
+
+interface Schema extends DBSchema {
+  meta: { key: 'meta'; value: Meta };
+  docs: { key: string; value: DocState };
+  outbox: { key: number; value: Op };
+  conflicts: { key: number; value: StoredConflict };
+  rejected: { key: number; value: StoredRejection };
+}
+
+export interface ApplySummary {
+  /** Remote operations merged (not counting duplicates). */
+  readonly applied: number;
+  /** Local operations the server accepted (removed from the outbox). */
+  readonly acked: number;
+  /** Local operations the server refused for good (moved to `rejected`). */
+  readonly refused: number;
+  readonly conflicts: readonly Conflict[];
+  readonly rejected: readonly RejectedOp[];
+  /** Whether any document changed. */
+  readonly changed: boolean;
+}
+
+const MAX_CONFLICTS_KEPT = 200;
+
+export function dbNameFor(space: string): string {
+  return `ofs:${space}`;
+}
+
+export function newReplicaId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(10));
+  return Array.from(bytes, (b) => b.toString(36).padStart(2, '0'))
+    .join('')
+    .slice(0, 16);
+}
+
+const docKey = (collection: string, id: string) => `${collection}/${id}`;
+
+/**
+ * The device's local database. Every method is one IndexedDB transaction, so
+ * several tabs (and the service worker) can use the same database safely:
+ * IndexedDB runs read-write transactions on overlapping stores one at a time.
+ *
+ * A local write updates the document, appends the operation to the outbox and
+ * advances the clock in a single transaction: the UI never shows a change that
+ * could be lost, and the outbox never holds a change the UI does not show.
+ */
+export class LocalStore {
+  private constructor(private readonly db: IDBPDatabase<Schema>) {}
+
+  static async open(name: string, makeReplicaId: () => string = newReplicaId): Promise<LocalStore> {
+    const db = await openDB<Schema>(name, 1, {
+      upgrade(database) {
+        database.createObjectStore('meta');
+        database.createObjectStore('docs');
+        database.createObjectStore('outbox', { keyPath: 'seq' });
+        database.createObjectStore('conflicts', { keyPath: 'key', autoIncrement: true });
+        database.createObjectStore('rejected', { keyPath: 'key', autoIncrement: true });
+      },
+      blocking() {
+        // A newer version of the app wants to upgrade the schema: let it.
+        db.close();
+      },
+    });
+    const tx = db.transaction('meta', 'readwrite');
+    if (!(await tx.store.get('meta'))) {
+      const replica = makeReplicaId();
+      await tx.store.put(
+        { replica, clock: zeroHlc(replica), seq: 0, vv: {}, cursor: 0, lastSyncAt: null } satisfies Meta,
+        'meta',
+      );
+    }
+    await tx.done;
+    return new LocalStore(db);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  async meta(): Promise<Meta> {
+    const meta = await this.db.get('meta', 'meta');
+    if (!meta) throw new Error('local store is not initialized');
+    return meta;
+  }
+
+  /** Record a local edit: returns the operation that now waits in the outbox. */
+  async write(
+    collection: string,
+    docId: string,
+    fields: Readonly<Record<string, JsonValue>>,
+    now = Date.now(),
+  ): Promise<Op> {
+    const tx = this.db.transaction(['meta', 'docs', 'outbox'], 'readwrite');
+    const meta = (await tx.objectStore('meta').get('meta'))!;
+    const clock = tick(meta.clock, now);
+    const seq = meta.seq + 1;
+    const op: Op = {
+      id: opId(meta.replica, seq),
+      replica: meta.replica,
+      seq,
+      hlc: encodeHlc(clock),
+      collection,
+      docId,
+      fields: { ...fields },
+      deps: meta.vv,
+    };
+    const docs = tx.objectStore('docs');
+    const key = docKey(collection, docId);
+    const { doc } = applyOp(await docs.get(key), op);
+    await Promise.all([
+      docs.put(doc, key),
+      tx.objectStore('outbox').put(op),
+      tx.objectStore('meta').put({ ...meta, clock, seq, vv: vvSet(meta.vv, meta.replica, seq) }, 'meta'),
+    ]);
+    await tx.done;
+    return op;
+  }
+
+  /** The oldest unacknowledged local operations, in sequence order. */
+  async pending(limit = Infinity): Promise<Op[]> {
+    const ops: Op[] = [];
+    let cursor = await this.db.transaction('outbox').store.openCursor();
+    while (cursor && ops.length < limit) {
+      ops.push(cursor.value);
+      cursor = await cursor.continue();
+    }
+    return ops;
+  }
+
+  async pendingCount(): Promise<number> {
+    return this.db.count('outbox');
+  }
+
+  /**
+   * Merge a server response: drop acknowledged operations from the outbox,
+   * record refusals and repair what they touched, then apply other replicas'
+   * operations in log order and advance the cursor. All in one transaction, so
+   * a crash half-way leaves the previous consistent state (and the next sync
+   * simply repeats the exchange, which is idempotent).
+   */
+  async applyResponse(res: SyncResponse, now = Date.now()): Promise<ApplySummary> {
+    const tx = this.db.transaction(['meta', 'docs', 'outbox', 'conflicts', 'rejected'], 'readwrite');
+    const metaStore = tx.objectStore('meta');
+    const docs = tx.objectStore('docs');
+    const outbox = tx.objectStore('outbox');
+    let meta = (await metaStore.get('meta'))!;
+    let acked = 0;
+    let refused = 0;
+    let changed = false;
+
+    for (const id of res.accepted) {
+      const seq = seqOf(id, meta.replica);
+      if (seq !== null && (await outbox.get(seq))) {
+        await outbox.delete(seq);
+        acked++;
+      }
+    }
+
+    const rejectedSeqs = new Set<number>();
+    for (const r of res.rejected) {
+      const seq = seqOf(r.id, meta.replica);
+      if (seq === null) continue;
+      const op = await outbox.get(seq);
+      // "Out of order" refusals are transient (an earlier op is missing); keep those.
+      if (!op || r.reason.startsWith('out of order')) continue;
+      rejectedSeqs.add(seq);
+      await tx.objectStore('rejected').add({ op, reason: r.reason, at: now });
+      await outbox.delete(seq);
+      refused++;
+    }
+    if (rejectedSeqs.size > 0) {
+      for (const repair of res.repairs) {
+        const key = docKey(repair.collection, repair.id);
+        const local = await docs.get(key);
+        if (!local) continue;
+        const fields: Record<string, FieldState> = { ...local.fields };
+        for (const [name, f] of Object.entries(local.fields)) {
+          if (f.replica !== meta.replica || !rejectedSeqs.has(f.seq)) continue;
+          const server = Object.hasOwn(repair.fields, name) ? repair.fields[name] : undefined;
+          if (server) fields[name] = server;
+          else delete fields[name];
+          changed = true;
+        }
+        await docs.put({ ...local, fields }, key);
+      }
+    }
+
+    let applied = 0;
+    const conflicts: Conflict[] = [];
+    for (const { op } of res.ops) {
+      if (op.replica === meta.replica || vvCovers(meta.vv, op.replica, op.seq)) continue;
+      const key = docKey(op.collection, op.docId);
+      const result = applyOp(await docs.get(key), op);
+      await docs.put(result.doc, key);
+      if (result.changed.length > 0) changed = true;
+      conflicts.push(...result.conflicts);
+      meta = {
+        ...meta,
+        clock: receive(meta.clock, decodeHlc(op.hlc), now),
+        vv: vvSet(meta.vv, op.replica, op.seq),
+      };
+      applied++;
+    }
+
+    const conflictStore = tx.objectStore('conflicts');
+    for (const c of conflicts) await conflictStore.add({ ...c, at: now });
+    if (conflicts.length > 0) {
+      const count = await conflictStore.count();
+      let cursor = count > MAX_CONFLICTS_KEPT ? await conflictStore.openCursor() : null;
+      for (let extra = count - MAX_CONFLICTS_KEPT; cursor && extra > 0; extra--) {
+        await cursor.delete();
+        cursor = await cursor.continue();
+      }
+    }
+
+    await metaStore.put({ ...meta, cursor: Math.max(meta.cursor, res.cursor), lastSyncAt: now }, 'meta');
+    await tx.done;
+    return { applied, acked, refused, conflicts, rejected: res.rejected, changed };
+  }
+
+  async docs(collection: string): Promise<DocState[]> {
+    const range = IDBKeyRange.bound(`${collection}/`, `${collection}/￿`);
+    return this.db.getAll('docs', range);
+  }
+
+  async doc(collection: string, id: string): Promise<DocState | undefined> {
+    return this.db.get('docs', docKey(collection, id));
+  }
+
+  /** Most recent conflicts first. */
+  async conflicts(limit = 50): Promise<StoredConflict[]> {
+    const out: StoredConflict[] = [];
+    let cursor = await this.db.transaction('conflicts').store.openCursor(null, 'prev');
+    while (cursor && out.length < limit) {
+      out.push(cursor.value);
+      cursor = await cursor.continue();
+    }
+    return out;
+  }
+
+  async dismissConflict(key: number): Promise<void> {
+    await this.db.delete('conflicts', key);
+  }
+
+  async clearConflicts(): Promise<void> {
+    await this.db.clear('conflicts');
+  }
+
+  async rejections(): Promise<StoredRejection[]> {
+    return this.db.getAll('rejected');
+  }
+}
+
+function seqOf(id: string, replica: string): number | null {
+  const prefix = `${replica}:`;
+  if (!id.startsWith(prefix)) return null;
+  const seq = Number(id.slice(prefix.length));
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
+}

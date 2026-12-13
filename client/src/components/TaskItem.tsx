@@ -1,0 +1,129 @@
+import { useEffect, useState } from 'react';
+import { NOTES_MAX, PRIORITIES, TITLE_MAX, type Priority, type Task } from '@ofs/core';
+import type { TaskPatch } from '../lib/tasks.ts';
+
+/**
+ * One task. Text fields keep a local draft while focused, so a remote update
+ * arriving mid-edit does not yank the text from under the cursor; the draft is
+ * written (only if it changed) on blur or Enter.
+ */
+export function TaskItem({ task, onUpdate }: { task: Task; onUpdate: (patch: TaskPatch) => Promise<void> }) {
+  const [title, setTitle] = useState(task.title);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [notes, setNotes] = useState(task.notes);
+  const [editingNotes, setEditingNotes] = useState(false);
+  const [showNotes, setShowNotes] = useState(task.notes !== '');
+  // Optimistic values: shown immediately, replaced by the stored value once the
+  // write (or a remote change) lands.
+  const [done, setDone] = useState(task.done);
+  const [priority, setPriority] = useState(task.priority);
+  useEffect(() => setDone(task.done), [task.done]);
+  useEffect(() => setPriority(task.priority), [task.priority]);
+
+  useEffect(() => {
+    if (!editingTitle) setTitle(task.title);
+  }, [task.title, editingTitle]);
+  useEffect(() => {
+    if (!editingNotes) setNotes(task.notes);
+  }, [task.notes, editingNotes]);
+
+  async function commitTitle() {
+    setEditingTitle(false);
+    const next = title.trim();
+    if (!next) setTitle(task.title);
+    else if (next !== task.title) await onUpdate({ title: next });
+  }
+
+  async function commitNotes() {
+    setEditingNotes(false);
+    if (notes !== task.notes) await onUpdate({ notes });
+  }
+
+  return (
+    <li
+      className={`task ${task.done ? 'done' : ''} prio-${task.priority}`}
+      data-testid="task"
+      data-task-id={task.id}
+      data-title={task.title}
+    >
+      <div className="row">
+        <input
+          type="checkbox"
+          checked={done}
+          aria-label={`Done: ${task.title}`}
+          onChange={(e) => {
+            setDone(e.target.checked);
+            void onUpdate({ done: e.target.checked });
+          }}
+          disabled={task.deleted}
+          data-testid="task-done"
+        />
+        <input
+          className="title"
+          aria-label="Title"
+          value={title}
+          maxLength={TITLE_MAX}
+          disabled={task.deleted}
+          onFocus={() => setEditingTitle(true)}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={() => void commitTitle()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') e.currentTarget.blur();
+            if (e.key === 'Escape') {
+              setTitle(task.title);
+              setEditingTitle(false);
+            }
+          }}
+          data-testid="task-title"
+        />
+        <select
+          aria-label="Priority"
+          value={priority}
+          disabled={task.deleted}
+          onChange={(e) => {
+            const next = e.target.value as Priority;
+            setPriority(next);
+            void onUpdate({ priority: next });
+          }}
+          data-testid="task-priority"
+        >
+          {PRIORITIES.map((p) => (
+            <option key={p} value={p}>
+              {p}
+            </option>
+          ))}
+        </select>
+        <button type="button" className="ghost" onClick={() => setShowNotes((s) => !s)} data-testid="task-notes-toggle">
+          Notes
+        </button>
+        {task.deleted ? (
+          <button type="button" onClick={() => void onUpdate({ deleted: false })} data-testid="task-restore">
+            Restore
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="danger"
+            onClick={() => void onUpdate({ deleted: true })}
+            data-testid="task-delete"
+          >
+            Delete
+          </button>
+        )}
+      </div>
+      {showNotes && (
+        <textarea
+          aria-label="Notes"
+          value={notes}
+          maxLength={NOTES_MAX}
+          rows={3}
+          disabled={task.deleted}
+          onFocus={() => setEditingNotes(true)}
+          onChange={(e) => setNotes(e.target.value)}
+          onBlur={() => void commitNotes()}
+          data-testid="task-notes"
+        />
+      )}
+    </li>
+  );
+}

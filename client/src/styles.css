@@ -1,0 +1,251 @@
+:root {
+  --bg: #f6f7f9;
+  --card: #fff;
+  --text: #1c2330;
+  --muted: #687385;
+  --line: #e2e6ec;
+  --accent: #2f6fed;
+  --ok: #1f9d55;
+  --warn: #c27c0e;
+  --bad: #d64545;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+.app {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 16px;
+}
+.statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+.brand h1 {
+  margin: 0;
+  font-size: 1.4rem;
+}
+.meta {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.sync {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 0.85rem;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-weight: 600;
+  background: #e8f5ee;
+  color: var(--ok);
+}
+.pill-offline {
+  background: #eceff3;
+  color: var(--muted);
+}
+.pill-syncing {
+  background: #e7efff;
+  color: var(--accent);
+}
+.pill-error {
+  background: #fdf0dc;
+  color: var(--warn);
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+}
+.dot-live {
+  opacity: 1;
+}
+.pending {
+  color: var(--muted);
+}
+.switch {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  cursor: pointer;
+}
+.banner {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fff7e6;
+  color: #7a4d00;
+}
+button,
+select,
+input,
+textarea {
+  font: inherit;
+}
+button {
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+button.danger {
+  color: var(--bad);
+}
+button.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.new-task {
+  display: flex;
+  gap: 8px;
+}
+.new-task input {
+  flex: 1;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.filters {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  margin: 14px 0 8px;
+}
+.filters button {
+  text-transform: capitalize;
+}
+.filters button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.counts {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.tasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.task {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+}
+.task.prio-high {
+  border-left-color: var(--bad);
+}
+.task.prio-low {
+  border-left-color: #b8c1cf;
+}
+.task .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.task .title {
+  flex: 1;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 6px;
+  background: transparent;
+}
+.task .title:focus {
+  border-color: var(--line);
+  background: #fff;
+}
+.task.done .title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.task textarea {
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px;
+}
+.empty {
+  color: var(--muted);
+  padding: 12px;
+  text-align: center;
+}
+.error {
+  color: var(--bad);
+}
+.conflicts {
+  margin-top: 20px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #fffaf0;
+  border: 1px solid #f1dfb8;
+  font-size: 0.9rem;
+}
+.conflicts h2 {
+  font-size: 1rem;
+  margin: 0;
+}
+.conflicts-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.conflicts ul {
+  padding-left: 18px;
+}
+.conflicts li {
+  margin-bottom: 6px;
+}
+.conflicts .actions {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 6px;
+}
+.hint {
+  color: var(--muted);
+  margin: 4px 0;
+}
+footer {
+  margin-top: 24px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.fatal {
+  padding: 24px;
+  color: var(--bad);
+}
