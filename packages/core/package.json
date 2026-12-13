@@ -1,0 +1,17 @@
+{
+  "name": "@ofs/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared sync core: hybrid logical clocks, version vectors, per-field LWW merge, wire protocol",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}

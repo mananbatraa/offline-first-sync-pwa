@@ -1,0 +1,27 @@
+{
+  "name": "@ofs/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sync server: append-only operation log (SQLite), HTTP sync endpoint, WebSocket pokes",
+  "exports": {
+    ".": "./src/index.ts",
+    "./portable": "./src/portable.ts"
+  },
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "esbuild src/main.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist/main.js --external:ws --sourcemap",
+    "start": "node --disable-warning=ExperimentalWarning dist/main.js",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ofs/core": "0.1.0",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.16"
+  }
+}
