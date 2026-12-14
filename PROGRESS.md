@@ -96,9 +96,39 @@ Test status (all passing locally):
   editing index.html and its precache revision in sw.js.
 - eslint, prettier, tsc clean; bundle budget ok. CI green on b5004b1 (bundle + update flow).
 
+Next steps (as of run 3; see run 4 below for the current list).
+
+## Run 4 (Dec 14, 10:40 AM): device presence and README drift test
+
+Done:
+
+- Core: `DevicePresence` / `DevicesResponse` + hand-written `parseDevicesResponse` (drops malformed
+  entries, caps at `MAX_DEVICES_LISTED` 200) so the client still carries no zod.
+- Server: `presence` table (first/last seen, delivered cursor; MIN/MAX upserts so a late flush never
+  rewinds), `OpStore.recordPresence` / `presence(space, limit)` in both stores (pending = other replicas'
+  ops after the cursor still in the log, pushed = replica seq). `PresenceTracker` coalesces per device in
+  memory and flushes in one tx every `PRESENCE_FLUSH_MS` (default 5000; 0 = every sync), on shutdown, and
+  before `GET /api/devices`; failed flushes keep the batch. Hub accepts `&replica=` on `/ws` (validated)
+  for the online flag. `GET /api/devices` adds `needsSnapshot` (cursor < compactedAt) and `online`.
+- Client: `lib/presence.ts` (`httpDevices`, `lastSeenLabel` on the server clock, `backlogLabel`),
+  `DevicesPanel` (`<details>`; fetches only when open, refreshes after each sync and every 15 s, keeps
+  the last list with a note while offline or forced offline, shows fetch errors); runtime sends the
+  replica id on the socket.
+- `server/test/readme.test.ts`: every env var read in config.ts is in the README table and setting it
+  to the documented default changes nothing; every route in app.ts/hub.ts is in the API table (verified
+  it fails on a wrong PORT default and a missing route).
+- smoke.sh: 13 checks (device presence). Bench: no change from presence (same range before/after on
+  this machine, which ran ~25% slower than when the README numbers were taken; numbers left as is).
+
+Test status (all passing locally):
+
+- core 96, server 127, client 70 vitest (293 unit/integration).
+- Playwright 11 e2e, 66/66 with `--repeat-each 6 --workers 4`.
+- eslint, prettier, tsc clean; bundle 78.2 / 10.4 KiB gzip (budget 92 / 13). smoke.sh 13/13.
+
 Next steps:
 
-1. Final polish run (Dec 14 10:40 PM): new screenshots (device names in the conflicts panel, update
-   banner), README numbers, README drift test (every env var in the config table, every endpoint
-   listed).
-2. Optional: per-device "last seen" in a devices panel; shared conflicts panel names in e2e screenshots.
+1. Final polish run (Dec 14 10:40 PM): new screenshots (Devices panel, device names in the conflicts
+   panel, update banner) with `scripts/screenshots.mjs`; re-check README numbers; CI green.
+2. Optional: "forget device" (admin) to drop stale presence rows; compaction watermark that keeps ops
+   recently-seen devices still need.
