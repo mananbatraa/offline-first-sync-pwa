@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Shared sync core: hybrid logical clocks, version vectors, per-field LWW merge, wire protocol",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./validation": "./src/validation.ts"
   },
   "scripts": {
     "test": "vitest run",

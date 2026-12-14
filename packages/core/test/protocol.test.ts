@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { encodeHlc } from '../src/hlc.ts';
-import { opSchema, syncRequestSchema, formatZodError, PROTOCOL_VERSION, MAX_OPS_PER_REQUEST } from '../src/protocol.ts';
+import { MAX_OPS_PER_REQUEST, parseServerMessage, PROTOCOL_VERSION } from '../src/protocol.ts';
+import { formatZodError, opSchema, serverMessageSchema, syncRequestSchema } from '../src/validation.ts';
 import { toTask, validateFields, TITLE_MAX } from '../src/schema.ts';
 import type { Op } from '../src/ops.ts';
 
@@ -101,5 +102,45 @@ describe('task schema', () => {
       deleted: false,
       createdAt: 0,
     });
+  });
+});
+
+describe('parseServerMessage', () => {
+  const valid: unknown[] = [
+    { type: 'hello', head: 0, protocol: PROTOCOL_VERSION },
+    { type: 'poke', head: 42 },
+    { type: 'poke', head: Number.MAX_SAFE_INTEGER },
+  ];
+  const invalid: unknown[] = [
+    null,
+    'poke',
+    [],
+    {},
+    { type: 'poke' },
+    { type: 'poke', head: -1 },
+    { type: 'poke', head: 1.5 },
+    { type: 'poke', head: '3' },
+    { type: 'poke', head: Number.MAX_SAFE_INTEGER + 1 },
+    { type: 'hello', head: 1 },
+    { type: 'hello', head: 1, protocol: 1.5 },
+    { type: 'shutdown', head: 1 },
+  ];
+
+  it.each(valid)('accepts %j', (msg) => {
+    expect(parseServerMessage(msg)).toEqual(msg);
+  });
+
+  it.each(invalid)('rejects %j', (msg) => {
+    expect(parseServerMessage(msg)).toBeNull();
+  });
+
+  it('agrees with the zod schema the server side uses', () => {
+    for (const msg of [...valid, ...invalid]) {
+      expect(parseServerMessage(msg) !== null, JSON.stringify(msg)).toBe(serverMessageSchema.safeParse(msg).success);
+    }
+  });
+
+  it('drops unknown extra fields', () => {
+    expect(parseServerMessage({ type: 'poke', head: 3, extra: true })).toEqual({ type: 'poke', head: 3 });
   });
 });

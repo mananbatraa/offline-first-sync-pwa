@@ -1,15 +1,13 @@
 import {
   decodeHlc,
-  formatZodError,
   MAX_PULL_PAGE,
   MAX_SNAPSHOT_PAGE,
   opId,
-  opSchema,
   PROTOCOL_VERSION,
-  syncRequestSchema,
   type Op,
   type SyncResponse,
 } from '@ofs/core';
+import { formatZodError, opSchema, syncRequestSchema } from '@ofs/core/validation';
 import type { OpStore, PushItem } from './store-types.ts';
 
 export class BadRequestError extends Error {

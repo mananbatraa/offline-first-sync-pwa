@@ -1,4 +1,4 @@
-import { serverMessageSchema, type Conflict } from '@ofs/core';
+import { parseServerMessage, type Conflict } from '@ofs/core';
 import type { ChangeChannel } from './channel.ts';
 import type { LocalStore } from './local-store.ts';
 import { SyncHttpError, type SyncEngine } from './sync-engine.ts';
@@ -278,15 +278,16 @@ export class SyncController {
     };
     socket.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;
-      let parsed;
+      let message;
       try {
-        parsed = serverMessageSchema.safeParse(JSON.parse(ev.data));
+        message = parseServerMessage(JSON.parse(ev.data));
       } catch {
         return;
       }
-      if (!parsed.success) return;
+      if (!message) return;
+      const { head } = message;
       void this.opts.store.meta().then((meta) => {
-        if (parsed.data.head > meta.cursor) this.requestSync();
+        if (head > meta.cursor) this.requestSync();
       });
     };
     socket.onerror = () => undefined;
