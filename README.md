@@ -39,7 +39,12 @@ Workbox precaching, `ws`, and `zod` on the server only).
   same reload. The first visit installs and takes over at once.
 - **Named devices.** A device can name itself ("Work laptop"); the name syncs like any document, so
   conflicts read "kept … from Phone" rather than a replica id. The server only lets a device name itself.
-- **Small client.** 77 KiB gzipped JavaScript and a 10 KiB service worker. Wire validation (`zod`)
+- **Device presence.** A Devices panel lists every device in the space from the server's point of view:
+  online now (open WebSocket), when it last synced, how many of the others' changes it still has to
+  download, and whether it will catch up from a snapshot. Before you pick up the tablet you left in a
+  drawer, you can see that it is 12 changes behind. Presence is recorded per sync in memory and written
+  to SQLite in batches (`PRESENCE_FLUSH_MS`), so a busy device does not pay a durable write per page.
+- **Small client.** 78 KiB gzipped JavaScript and a 10 KiB service worker. Wire validation (`zod`)
   lives in `@ofs/core/validation`, which only the server imports; CI fails if the bundle grows past its
   budget or `zod` leaks back in ([`scripts/check-bundle.mjs`](scripts/check-bundle.mjs)).
 - **Spaces.** `?space=team-1` gives an independent dataset (own log, own pokes, own IndexedDB
@@ -69,8 +74,13 @@ flowchart LR
     LOG[("SQLite (node:sqlite)<br/>ops (append-only log) · replicas(seq)<br/>docs (merged) · rejected")]
     SNAP[("snapshots · snapshot_docs<br/>(compacted log prefix)")]
     CMP["Compactor<br/>keep newest N ops, fold the rest"]
-    HUB["WebSocket hub<br/>/ws?space=…"]
+    HUB["WebSocket hub<br/>/ws?space=…&replica=…"]
+    PRS["PresenceTracker<br/>last sync + cursor per device,<br/>batched writes"]
+    DEV["GET /api/devices<br/>last seen · backlog · online"]
     API --> LOG
+    API -- "record" --> PRS -- "flush, one tx" --> LOG
+    DEV --> LOG
+    DEV -. "online?" .-> HUB
     CMP -- "fold + delete, one tx" --> LOG
     CMP --> SNAP
     API -- "cursor older than snapshot" --> SNAP
@@ -79,6 +89,7 @@ flowchart LR
   ENG -- "push ops + cursor" --> API
   API -- "accepted · rejected · others' ops<br/>(or a snapshot page)" --> ENG
   HUB -- "poke {head}" --> CTL
+  UI -- "Devices panel" --> DEV
 ```
 
 The repository is an npm workspace with three packages:
@@ -246,13 +257,15 @@ docker compose up --build                 # http://localhost:8787, log stored in
 | `COMPACT_RETAIN_OPS`  | `10000`        | Newest operations per space that always stay in the log.                   |
 | `COMPACT_MIN_OPS`     | `1000`         | Compact a space only once at least this many ops can be folded.            |
 | `ADMIN_TOKEN`         | (empty)        | Bearer token for `POST /api/admin/compact` (16+ chars); empty disables it. |
+| `PRESENCE_FLUSH_MS`   | `5000`         | How often device presence is written to SQLite; `0` writes on every sync.  |
 
 ### HTTP API
 
 | Endpoint                                   | Purpose                                                                                                  |
 | ------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
 | `POST /api/sync`                           | Push outbox + pull others' ops after `cursor` (see `packages/core/src/protocol.ts`).                     |
-| `GET /ws?space=…`                          | WebSocket; server sends `hello` and `poke {head}` (receive-only).                                        |
+| `GET /ws?space=…&replica=…`                | WebSocket; server sends `hello` and `poke {head}` (receive-only). `replica` marks the device online.     |
+| `GET /api/devices?space=…`                 | Devices seen in the space: first/last sync, delivered cursor, pending ops, needs snapshot, online.       |
 | `GET /api/docs?space=…&collection=tasks`   | Merged documents, with per-field winners (debugging, tests).                                             |
 | `GET /api/stats?space=…`                   | Log head, snapshot position, store counts, WebSocket clients.                                            |
 | `POST /api/admin/compact?space=…&retain=N` | Compact now, keeping the newest `N` ops (default 0). Needs `Authorization: Bearer $ADMIN_TOKEN`.         |
@@ -318,6 +331,12 @@ number of edits per document, which is exactly what a long-lived task list accum
   safe to reload at any time, because nothing the user typed and saved lives only in memory.
 - **Background Sync** is a Chromium feature. Other browsers fall back to syncing when the app is open
   (on `online`, on focus, on WebSocket pokes and every 60 s).
+- **Presence is a status display, not a log.** The server records the cursor it _delivered_ to a device
+  (the response cursor), not the one the device confirmed, so a device that loses a response looks
+  caught up a little early; its next sync corrects it. Presence is kept in memory between flushes, so a
+  crash loses at most `PRESENCE_FLUSH_MS` of "last seen" updates, and stored times and cursors only move
+  forward, so a late flush cannot rewind them. Counting a device's pending ops is one indexed range
+  count per device (the list is capped at 200 devices).
 - **Security.** Spaces are not authenticated: anyone who knows a space id can read and write it. A real
   deployment would put the sync endpoint behind auth and map users to spaces. The server does validate
   every op against the task schema, bounds sizes, and sends a strict CSP.
@@ -326,8 +345,8 @@ number of edits per document, which is exactly what a long-lived task list accum
 
 ```
 packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · schema.ts · protocol.ts · validation.ts (zod, server only)
-server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
-client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/sw-update.ts · lib/devices.ts · sw.ts · App.tsx · components/
+server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · presence.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
+client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/sw-update.ts · lib/devices.ts · lib/presence.ts · sw.ts · App.tsx · components/
 e2e/                Playwright specs
 scripts/            smoke.sh · bench.mjs · screenshots.mjs · check-bundle.mjs
 ```
