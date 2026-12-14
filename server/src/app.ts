@@ -4,7 +4,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
-import { DEFAULT_SPACE, docValues, MAX_DEVICES_LISTED, SPACE_RE, type DevicesResponse } from '@ofs/core';
+import { DEFAULT_SPACE, docValues, isValidNodeId, MAX_DEVICES_LISTED, SPACE_RE, type DevicesResponse } from '@ofs/core';
 import { Compactor } from './compaction.ts';
 import type { Config } from './config.ts';
 import { PokeHub } from './hub.ts';
@@ -61,7 +61,11 @@ export function createApp(config: Config, store: OpStore): App {
   const staticRoot = config.staticDir ? resolve(config.staticDir) : '';
   const compactor = new Compactor(
     store,
-    { retainOps: config.compactRetainOps, minOps: config.compactMinOps },
+    {
+      retainOps: config.compactRetainOps,
+      minOps: config.compactMinOps,
+      deviceWindowMs: config.compactDeviceWindowMs,
+    },
     (results, error) => {
       if (error) {
         metrics.compactions.inc({ result: 'error' });
@@ -71,10 +75,20 @@ export function createApp(config: Config, store: OpStore): App {
       for (const r of results) {
         metrics.compactions.inc({ result: 'ok' });
         metrics.opsCompacted.inc({}, r.folded);
-        console.log(`compacted space ${r.space}: folded ${r.folded} ops up to ${r.at} (${r.docs} docs in snapshot)`);
+        const held = r.heldForDevices > 0 ? `, kept ${r.heldForDevices} more for recently seen devices` : '';
+        console.log(
+          `compacted space ${r.space}: folded ${r.folded} ops up to ${r.at} (${r.docs} docs in snapshot${held})`,
+        );
       }
     },
+    () => presence.flush(),
   );
+
+  function requireAdmin(req: IncomingMessage, method: string): void {
+    if (!config.adminToken) throw new HttpError(404, 'not found');
+    if (req.method !== method) throw new HttpError(405, `use ${method}`);
+    if (!bearerMatches(req.headers.authorization, config.adminToken)) throw new HttpError(401, 'unauthorized');
+  }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -118,10 +132,9 @@ export function createApp(config: Config, store: OpStore): App {
     }
 
     if (path === '/api/admin/compact') {
-      if (!config.adminToken) throw new HttpError(404, 'not found');
-      if (req.method !== 'POST') throw new HttpError(405, 'use POST');
-      if (!bearerMatches(req.headers.authorization, config.adminToken)) throw new HttpError(401, 'unauthorized');
+      requireAdmin(req, 'POST');
       // Explicit compaction: `retain` (default 0) newest operations stay in the log.
+      // It ignores the device watermark: the operator asked for this fold.
       const retainRaw = url.searchParams.get('retain') ?? '0';
       const retain = Number(retainRaw);
       if (!Number.isInteger(retain) || retain < 0) throw new HttpError(400, 'retain must be a non-negative integer');
@@ -133,6 +146,18 @@ export function createApp(config: Config, store: OpStore): App {
         metrics.opsCompacted.inc({}, result.folded);
       }
       return sendJson(res, 200, result ?? { space, at: store.compactedAt(space), folded: 0, docs: 0 });
+    }
+
+    if (path === '/api/admin/devices') {
+      requireAdmin(req, 'DELETE');
+      // Forget a device: drop its presence row, so it leaves the devices list and
+      // stops holding back compaction. It comes back if it ever syncs again.
+      const space = spaceParam(url);
+      const replica = url.searchParams.get('replica') ?? '';
+      if (!isValidNodeId(replica)) throw new HttpError(400, 'invalid replica id');
+      presence.flush(); // so a sync buffered just before is forgotten too, not written back later
+      const forgotten = store.forgetDevice(space, replica);
+      return sendJson(res, forgotten ? 200 : 404, { space, replica, forgotten });
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method not allowed');

@@ -45,13 +45,16 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
 [ "$code" = "101" ] && check 'websocket upgrade'
 
 if [ -n "$ADMIN_TOKEN" ]; then
-  want=$((want + 2))
+  want=$((want + 3))
   curl -fsS -X POST "$BASE/api/admin/compact?space=smoke&retain=0" -H "authorization: Bearer $ADMIN_TOKEN" |
     grep -q '"space":"smoke"' && check 'admin compaction'
   boot=$(curl -fsS -X POST "$BASE/api/sync" -H 'content-type: application/json' \
     -d '{"protocol":1,"space":"smoke","replica":"smokeC","cursor":0,"ops":[]}')
   # (here-strings, not echo | grep -q: grep exiting early would SIGPIPE echo under pipefail)
   grep -q '"snapshot":{"at":' <<<"$boot" && grep -q '"value":"smoke test"' <<<"$boot" && check 'snapshot bootstrap'
+  curl -fsS -X DELETE "$BASE/api/admin/devices?space=smoke&replica=smokeC" -H "authorization: Bearer $ADMIN_TOKEN" |
+    grep -q '"forgotten":true' && ! grep -q '"replica":"smokeC"' <<<"$(curl -fsS "$BASE/api/devices?space=smoke")" &&
+    check 'forget device'
 fi
 
 echo "$pass/$want checks passed"

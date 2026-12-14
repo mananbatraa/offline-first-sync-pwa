@@ -215,6 +215,79 @@ describe('admin compaction endpoint', () => {
   });
 });
 
+describe('admin forget-device endpoint', () => {
+  const TOKEN = 'test-admin-token-0123456789';
+  let app: App;
+  let store: SqliteStore;
+  let base: string;
+
+  async function start(env: Record<string, string>): Promise<void> {
+    store = new SqliteStore(':memory:');
+    app = createApp(loadConfig({ PORT: '0', COMPACT_INTERVAL_MS: '0', PRESENCE_FLUSH_MS: '60000', ...env }), store);
+    base = `http://127.0.0.1:${(await app.listen()).port}`;
+  }
+  afterEach(async () => {
+    await app.close();
+    store.close();
+  });
+
+  const sync = (body: unknown) =>
+    fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then((r) => r.json() as Promise<SyncResponse>);
+  const forget = (query: string, init: RequestInit = {}) =>
+    fetch(`${base}/api/admin/devices?${query}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${TOKEN}` },
+      ...init,
+    });
+
+  it('is off without ADMIN_TOKEN', async () => {
+    await start({});
+    expect((await forget('replica=a')).status).toBe(404);
+  });
+
+  it('checks method, token and ids', async () => {
+    await start({ ADMIN_TOKEN: TOKEN });
+    expect((await forget('replica=a', { method: 'POST' })).status).toBe(405);
+    expect((await forget('replica=a', { headers: {} })).status).toBe(401);
+    expect((await forget('replica=a', { headers: { authorization: 'Bearer nope' } })).status).toBe(401);
+    expect((await forget('')).status).toBe(400);
+    expect((await forget('replica=has%20space')).status).toBe(400);
+    expect((await forget('replica=a&space=BAD!')).status).toBe(400);
+    const missing = await forget('replica=ghost');
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ space: 'default', replica: 'ghost', forgotten: false });
+  });
+
+  it('forgets a device whose sync is still buffered, and the device stops holding back compaction', async () => {
+    await start({ ADMIN_TOKEN: TOKEN, COMPACT_RETAIN_OPS: '1', COMPACT_MIN_OPS: '1' });
+    const a = new TestDevice('a');
+    const phone = new TestDevice('phone');
+    await sync(phone.request([])); // phone seen at cursor 0, buffered (flush every 60 s)
+    await sync(
+      a.request([a.write('t1', { title: 'x' }), a.write('t2', { title: 'y' }), a.write('t3', { title: 'z' })]),
+    );
+
+    // The background job flushes presence first, so the phone's cursor 0 holds everything.
+    expect(app.compactor.runOnce()).toEqual([]);
+
+    const res = await forget('replica=phone');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ space: 'default', replica: 'phone', forgotten: true });
+    const list = (await (await fetch(`${base}/api/devices`)).json()) as { devices: { replica: string }[] };
+    expect(list.devices.map((d) => d.replica)).toEqual(['a']);
+
+    // a is caught up (cursor 3), so only retainOps limits the fold now.
+    expect(app.compactor.runOnce()).toMatchObject([{ at: 2, folded: 2, heldForDevices: 0 }]);
+    // If the phone syncs again it reappears, and bootstraps from the snapshot.
+    const again = await sync(phone.request([]));
+    expect(again.snapshot).toMatchObject({ at: 2 });
+  });
+});
+
 async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!cond()) {
