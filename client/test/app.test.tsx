@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { docValues } from '@ofs/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App.tsx';
 import { localChannel } from '../src/lib/channel.ts';
@@ -37,12 +38,16 @@ describe('App', () => {
     expect(within(item).getByTestId<HTMLInputElement>('task-title').value).toBe('Write README');
     await user.click(within(item).getByTestId('task-done'));
 
+    // The checkbox is optimistic: its write lands in IndexedDB (and the outbox)
+    // a moment after the click, so "synced" alone can be observed before it.
     await waitFor(() => {
+      expect(screen.getByText('0 open · 1 done')).toBeTruthy();
       expect(screen.getByTestId('pending-count').dataset.count).toBe('0');
       expect(screen.getByTestId('sync-status').dataset.state).toBe('idle');
     });
-    expect(server.store.docs('default', 'tasks')).toHaveLength(1);
-    expect(screen.getByText('0 open · 1 done')).toBeTruthy();
+    expect(server.store.docs('default', 'tasks').map(docValues)).toEqual([
+      expect.objectContaining({ title: 'Write README', done: true }),
+    ]);
     server.close();
   });
 
