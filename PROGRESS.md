@@ -66,10 +66,39 @@ Test status (all passing locally):
 - Playwright 8 e2e, 64/64 with `--repeat-each 8 --workers 4`.
 - eslint, prettier, tsc clean. smoke.sh 12/12 against the built server.
 
+Next steps (as of run 2; see run 3 below for the current list).
+
+## Run 3 (Dec 13, 10:40 PM): smaller bundle, update flow, device names
+
+Done:
+
+- Bundle: zod schemas moved to `packages/core/src/validation.ts` (`@ofs/core/validation`, server only);
+  the client parses WebSocket messages with `parseServerMessage` (tested to agree with the zod schema).
+  App JS 105 -> 77 KiB gzip, service worker 37 -> 10 KiB. `scripts/check-bundle.mjs`
+  (`npm run check:bundle`, in CI after build) enforces gzip budgets (92 / 13 KiB) and fails if zod
+  strings appear in a browser bundle (verified it fails on the old build).
+- Service worker update flow: `sw.ts` no longer calls `skipWaiting()` on install (first install still
+  activates and `clientsClaim`s). `client/src/lib/sw-update.ts`: `UpdateWatcher` (waiting worker at
+  load, `updatefound` -> installed, Reload posts SKIP_WAITING and reloads once on `controllerchange`,
+  other tabs keep offering the reload instead of reloading under the user) + `UpdateStore` for
+  `useSyncExternalStore`; `UpdateBanner`; checks every 30 min and on visibility.
+- Device names: `devices` collection (doc id = replica id, field `name`, max 40 chars, no control
+  chars); server refuses naming another device (`validateAuthor`). Status bar "name this device"
+  inline editor; conflicts panel says "from Phone" (`describeDevice`).
+- Fixed a flaky app test (~1 in 3): asserted counts right after sync went idle, before the optimistic
+  checkbox write reached IndexedDB.
+
+Test status (all passing locally):
+
+- core 80, server 70, client 52 vitest (202 unit/integration).
+- Playwright 10 e2e, 40/40 with `--repeat-each 4 --workers 4`. New `e2e/update.spec.ts` runs its own
+  server over a temp copy of `client/dist` (ports 4500+/4600+ worker index) and "deploys" build 2 by
+  editing index.html and its precache revision in sw.js.
+- eslint, prettier, tsc clean; bundle budget ok. CI green on b5004b1 (bundle + update flow).
+
 Next steps:
 
-1. Client bundle: zod is most of the ~348 kB JS; use `zod/mini` or hand validators on the client.
-2. Service worker update flow ("new version" toast) and an e2e test for it.
-3. Friendly device names instead of replica ids in the conflicts panel.
-4. Final polish run (Dec 14 10:40 PM): README numbers, screenshots, README drift test
-   (every env var in the config table, every endpoint listed).
+1. Final polish run (Dec 14 10:40 PM): new screenshots (device names in the conflicts panel, update
+   banner), README numbers, README drift test (every env var in the config table, every endpoint
+   listed).
+2. Optional: per-device "last seen" in a devices panel; shared conflicts panel names in e2e screenshots.

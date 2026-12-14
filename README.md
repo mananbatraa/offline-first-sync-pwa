@@ -9,7 +9,7 @@ real conflicts apart from ordinary edits so the UI can show what was overwritten
 
 Everything on the sync path is written from scratch: the clock, the merge, the outbox, the protocol,
 the server log and the scheduler. Libraries are used only for the plumbing around it (React, `idb`,
-Workbox precaching, `ws`, `zod`).
+Workbox precaching, `ws`, and `zod` on the server only).
 
 | Offline: edits wait in the outbox          | Back online: merged, with the conflict explained       |
 | ------------------------------------------ | ------------------------------------------------------ |
@@ -33,6 +33,15 @@ Workbox precaching, `ws`, `zod`).
   the same field keeps the later edit, and the overwritten value is listed with a one-click restore.
 - **Log compaction.** The server folds old operations into a snapshot; new or long-offline devices
   bootstrap from it in resumable pages instead of replaying history (20x fewer bytes at 100k ops).
+- **Updates on your terms.** A new deploy installs its service worker in the background, and open tabs
+  show "a new version is available" instead of having their code swapped underneath them. Reload
+  activates it (unsynced writes are safe in the outbox); other tabs keep their state and offer the
+  same reload. The first visit installs and takes over at once.
+- **Named devices.** A device can name itself ("Work laptop"); the name syncs like any document, so
+  conflicts read "kept … from Phone" rather than a replica id. The server only lets a device name itself.
+- **Small client.** 77 KiB gzipped JavaScript and a 10 KiB service worker. Wire validation (`zod`)
+  lives in `@ofs/core/validation`, which only the server imports; CI fails if the bundle grows past its
+  budget or `zod` leaks back in ([`scripts/check-bundle.mjs`](scripts/check-bundle.mjs)).
 - **Spaces.** `?space=team-1` gives an independent dataset (own log, own pokes, own IndexedDB
   database). Tests use one space each.
 
@@ -258,14 +267,14 @@ npx playwright test      # end-to-end against the production build (run npm run 
 npm run lint && npm run typecheck && npm run format:check
 ```
 
-| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------ | ----: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (vitest) |    56 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops.                                                                                                                                            |
-| `server` (vitest)        |    69 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer; HTTP errors (400/401/405/413/415), admin endpoint, static caching, path traversal, WebSocket pokes per space.                                                                               |
-| `client` (vitest)        |    37 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library. |
-| Playwright (Chromium)    |     8 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges.                                      |
+| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------ | ----: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core` (vitest) |    80 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules.                                                                                                                                                                                                                   |
+| `server` (vitest)        |    70 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer; HTTP errors (400/401/405/413/415), admin endpoint, static caching, path traversal, WebSocket pokes per space.                                                                                                                                                                                                                                            |
+| `client` (vitest)        |    52 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including naming the device); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update). |
+| Playwright (Chromium)    |    10 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs.       |
 
-CI (GitHub Actions) runs lint, format, type-check, unit tests and build, then the Playwright suite,
+CI (GitHub Actions) runs lint, format, type-check, unit tests, build and the bundle budget, then the Playwright suite,
 then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (12 checks,
 including compaction and a snapshot bootstrap, then a restart to check the log and the snapshot survive
 on the volume).
@@ -303,6 +312,10 @@ number of edits per document, which is exactly what a long-lived task list accum
   that have been compacted away.
 - **Causal delivery is assumed for conflict classification only.** Convergence does not depend on it;
   the property tests apply operations in arbitrary orders.
+- **No silent `skipWaiting`.** Activating a new service worker immediately is simpler, but it swaps the
+  precache and fetch handling under pages still running the old bundle, which breaks as soon as a
+  release changes an asset name or the IndexedDB schema. Waiting for the user costs one click and is
+  safe to reload at any time, because nothing the user typed and saved lives only in memory.
 - **Background Sync** is a Chromium feature. Other browsers fall back to syncing when the app is open
   (on `online`, on focus, on WebSocket pokes and every 60 s).
 - **Security.** Spaces are not authenticated: anyone who knows a space id can read and write it. A real
@@ -312,11 +325,11 @@ number of edits per document, which is exactly what a long-lived task list accum
 ## Project layout
 
 ```
-packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · schema.ts · protocol.ts
+packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · schema.ts · protocol.ts · validation.ts (zod, server only)
 server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
-client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · sw.ts · App.tsx · components/
+client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/sw-update.ts · lib/devices.ts · sw.ts · App.tsx · components/
 e2e/                Playwright specs
-scripts/            smoke.sh · bench.mjs · screenshots.mjs
+scripts/            smoke.sh · bench.mjs · screenshots.mjs · check-bundle.mjs
 ```
 
 ## License
