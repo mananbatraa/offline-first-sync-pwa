@@ -71,7 +71,8 @@ describe('App', () => {
     render(<App rt={rt} />);
 
     await user.type(screen.getByTestId('new-task-input'), 'Milk{Enter}');
-    await waitFor(() => expect(screen.getByTestId('pending-count').dataset.count).toBe('0'));
+    // The pending count is already 0 before the write lands, so wait for the server to have it.
+    await waitFor(() => expect(server.store.docs('default', 'tasks')).toHaveLength(1));
     await engineFor(other, server).sync();
 
     await user.click(screen.getByTestId('offline-toggle'));
@@ -111,10 +112,12 @@ describe('App', () => {
     await user.click(screen.getByTestId('device-rename'));
     await user.type(screen.getByTestId('device-name-input'), '  Work   laptop {Enter}');
     expect((await screen.findByTestId('device-name')).textContent).toBe('Work laptop');
+    await waitFor(() =>
+      expect(server.store.docs('default', 'devices').map((d) => [d.id, docValues(d)])).toEqual([
+        [replica, { name: 'Work laptop' }],
+      ]),
+    );
     await waitFor(() => expect(screen.getByTestId('pending-count').dataset.count).toBe('0'));
-    expect(server.store.docs('default', 'devices').map((d) => [d.id, docValues(d)])).toEqual([
-      [replica, { name: 'Work laptop' }],
-    ]);
 
     // Escape cancels; an unchanged name writes nothing.
     await user.click(screen.getByTestId('device-rename'));
@@ -138,7 +141,7 @@ describe('App', () => {
     render(<App rt={rt} />);
 
     await user.type(screen.getByTestId('new-task-input'), 'Pack{Enter}');
-    await waitFor(() => expect(screen.getByTestId('pending-count').dataset.count).toBe('0'));
+    await waitFor(() => expect(server.store.docs('default', 'tasks')).toHaveLength(1));
     await user.click(screen.getByText(/^Devices/));
     await waitFor(() => expect(screen.getAllByTestId('device-row')).toHaveLength(2));
 
