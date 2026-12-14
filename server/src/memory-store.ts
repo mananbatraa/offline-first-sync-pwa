@@ -225,6 +225,22 @@ export class MemoryStore implements OpStore {
       .slice(0, limit);
   }
 
+  oldestActiveCursor(name: string, seenSince: number): number | null {
+    let min: number | null = null;
+    for (const p of this.space(name).presence.values()) {
+      if (p.lastSeenAt >= seenSince && (min === null || p.cursor < min)) min = p.cursor;
+    }
+    return min;
+  }
+
+  opsUpTo(name: string, pos: number): number {
+    return this.space(name).log.filter((e) => e.pos <= pos).length;
+  }
+
+  forgetDevice(name: string, replica: string): boolean {
+    return this.space(name).presence.delete(replica);
+  }
+
   replicaSeq(space: string, replica: string): number {
     return this.space(space).seqs.get(replica) ?? 0;
   }

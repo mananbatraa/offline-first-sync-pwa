@@ -77,6 +77,58 @@ describe.each<[string, () => OpStore]>([
   });
 });
 
+describe.each<[string, () => OpStore]>([
+  ['SqliteStore', () => new SqliteStore(':memory:')],
+  ['MemoryStore', () => new MemoryStore()],
+])('%s compaction watermark and forgetting (shared contract)', (_name, make) => {
+  let store: OpStore;
+  beforeEach(() => (store = make()));
+  afterEach(() => store.close());
+
+  it('finds the lowest cursor among devices seen since a time', () => {
+    expect(store.oldestActiveCursor('s', 0)).toBeNull();
+    store.recordPresence([
+      { space: 's', replica: 'old', at: 100, cursor: 1 },
+      { space: 's', replica: 'mid', at: 500, cursor: 7 },
+      { space: 's', replica: 'new', at: 900, cursor: 12 },
+      { space: 'other', replica: 'x', at: 900, cursor: 0 },
+    ]);
+    expect(store.oldestActiveCursor('s', 0)).toBe(1);
+    expect(store.oldestActiveCursor('s', 100)).toBe(1); // inclusive
+    expect(store.oldestActiveCursor('s', 101)).toBe(7);
+    expect(store.oldestActiveCursor('s', 900)).toBe(12);
+    expect(store.oldestActiveCursor('s', 901)).toBeNull();
+    expect(store.oldestActiveCursor('other', 0)).toBe(0);
+  });
+
+  it('counts the operations still in the log at or before a position', () => {
+    const a = new TestDevice('a');
+    push(store, a, 6);
+    push(store, new TestDevice('z'), 2, 'other'); // positions are global; other spaces never count
+    expect(store.opsUpTo('s', 0)).toBe(0);
+    expect(store.opsUpTo('s', 4)).toBe(4);
+    expect(store.opsUpTo('s', 100)).toBe(6);
+    store.compact('s', 3);
+    expect(store.opsUpTo('s', 4)).toBe(1); // 1-3 were folded away
+  });
+
+  it('forgets a device in one space only, and reports whether it knew it', () => {
+    store.recordPresence([
+      { space: 's', replica: 'a', at: 1, cursor: 0 },
+      { space: 's', replica: 'b', at: 2, cursor: 0 },
+      { space: 'other', replica: 'a', at: 3, cursor: 0 },
+    ]);
+    expect(store.forgetDevice('s', 'a')).toBe(true);
+    expect(store.forgetDevice('s', 'a')).toBe(false);
+    expect(store.forgetDevice('s', 'nobody')).toBe(false);
+    expect(store.presence('s', 10).map((p) => p.replica)).toEqual(['b']);
+    expect(store.presence('other', 10).map((p) => p.replica)).toEqual(['a']);
+    // It comes back (with a fresh first-seen time) if it syncs again.
+    store.recordPresence([{ space: 's', replica: 'a', at: 50, cursor: 4 }]);
+    expect(store.presence('s', 10)[0]).toMatchObject({ replica: 'a', firstSeenAt: 50, cursor: 4 });
+  });
+});
+
 describe('SqliteStore presence persistence', () => {
   it('survives a restart', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ofs-presence-'));

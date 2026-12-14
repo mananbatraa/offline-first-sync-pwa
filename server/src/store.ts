@@ -369,6 +369,25 @@ export class SqliteStore implements OpStore {
       .all(space, limit) as unknown as StoredPresence[];
   }
 
+  oldestActiveCursor(space: string, seenSince: number): number | null {
+    const row = this.db
+      .prepare('SELECT MIN(cursor) AS c FROM presence WHERE space = ? AND last_seen >= ?')
+      .get(space, seenSince) as { c: number | null } | undefined;
+    return row?.c ?? null;
+  }
+
+  opsUpTo(space: string, pos: number): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM ops WHERE space = ? AND pos <= ?').get(space, pos) as {
+      n: number;
+    };
+    return row.n;
+  }
+
+  forgetDevice(space: string, replica: string): boolean {
+    const r = this.db.prepare('DELETE FROM presence WHERE space = ? AND replica = ?').run(space, replica);
+    return Number(r.changes) > 0;
+  }
+
   replicaSeq(space: string, replica: string): number {
     const row = this.db.prepare('SELECT seq FROM replicas WHERE space = ? AND replica = ?').get(space, replica) as
       { seq: number } | undefined;

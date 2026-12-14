@@ -130,5 +130,15 @@ export interface OpStore {
   recordPresence(updates: readonly PresenceUpdate[]): void;
   /** Devices seen in `space`, most recently seen first (ties by replica id). */
   presence(space: string, limit: number): StoredPresence[];
+  /**
+   * Lowest cursor among devices of `space` last seen at or after `seenSince`
+   * (server ms), or null if none was. Compaction keeps the log after it, so
+   * devices in active use keep pulling deltas instead of a snapshot.
+   */
+  oldestActiveCursor(space: string, seenSince: number): number | null;
+  /** Operations of `space` still in the log at or before `pos`. */
+  opsUpTo(space: string, pos: number): number;
+  /** Drop a device's presence row (an admin "forget"). True if there was one. */
+  forgetDevice(space: string, replica: string): boolean;
   close(): void;
 }
