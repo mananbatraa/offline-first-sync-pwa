@@ -52,6 +52,28 @@ export interface CompactResult {
   readonly docs: number;
 }
 
+/** One device's latest sync, as recorded by the presence tracker. */
+export interface PresenceUpdate {
+  readonly space: string;
+  readonly replica: string;
+  /** Server time (ms) of the sync request. */
+  readonly at: number;
+  /** Log position the response delivered the device up to. */
+  readonly cursor: number;
+}
+
+/** A device's stored presence plus what the log says about it. */
+export interface StoredPresence {
+  readonly replica: string;
+  readonly firstSeenAt: number;
+  readonly lastSeenAt: number;
+  readonly cursor: number;
+  /** Other replicas' operations after `cursor` still in the log. */
+  readonly pending: number;
+  /** Highest own sequence number the server has from this replica (0 if it never pushed). */
+  readonly pushed: number;
+}
+
 /** Opaque snapshot page key: the (collection, id) of the last document returned. */
 export function encodeSnapshotKey(collection: string, id: string): string {
   return JSON.stringify([collection, id]);
@@ -101,5 +123,12 @@ export interface OpStore {
   spaces(): SpaceInfo[];
   /** Position of the newest operation older than the `keep` newest ones, if any. */
   positionBefore(space: string, keep: number): number | null;
+  /**
+   * Store the latest sync of each device, in one transaction. `lastSeenAt` and
+   * `cursor` only move forward, so a late flush of an older update is harmless.
+   */
+  recordPresence(updates: readonly PresenceUpdate[]): void;
+  /** Devices seen in `space`, most recently seen first (ties by replica id). */
+  presence(space: string, limit: number): StoredPresence[];
   close(): void;
 }

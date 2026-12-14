@@ -22,6 +22,7 @@ export interface SyncServiceOptions {
 
 export interface SyncOutcome {
   readonly space: string;
+  readonly replica: string;
   readonly response: SyncResponse;
   readonly appended: number;
   readonly duplicates: number;
@@ -93,6 +94,7 @@ export class SyncService {
       const page = this.store.snapshotPage(req.space, after, MAX_SNAPSHOT_PAGE);
       return {
         space: req.space,
+        replica: req.replica,
         appended: result.appended,
         duplicates: result.duplicates,
         snapshotDocs: page.docs.length,
@@ -115,6 +117,7 @@ export class SyncService {
 
     return {
       space: req.space,
+      replica: req.replica,
       appended: result.appended,
       duplicates: result.duplicates,
       snapshotDocs: 0,

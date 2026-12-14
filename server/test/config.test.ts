@@ -16,6 +16,7 @@ describe('loadConfig', () => {
       compactRetainOps: 10_000,
       compactMinOps: 1_000,
       adminToken: '',
+      presenceFlushMs: 5000,
     });
   });
 
@@ -26,8 +27,16 @@ describe('loadConfig', () => {
       DB_PATH: ':memory:',
       LOG_REQUESTS: 'yes',
       MAX_CLOCK_SKEW_MS: '0',
+      PRESENCE_FLUSH_MS: '0',
     });
-    expect(c).toMatchObject({ port: 9000, host: '0.0.0.0', dbPath: ':memory:', logRequests: true, maxClockSkewMs: 0 });
+    expect(c).toMatchObject({
+      port: 9000,
+      host: '0.0.0.0',
+      dbPath: ':memory:',
+      logRequests: true,
+      maxClockSkewMs: 0,
+      presenceFlushMs: 0,
+    });
   });
 
   it.each([
@@ -38,6 +47,7 @@ describe('loadConfig', () => {
     ['COMPACT_MIN_OPS', '0'],
     ['COMPACT_INTERVAL_MS', '-1'],
     ['ADMIN_TOKEN', 'short'],
+    ['PRESENCE_FLUSH_MS', '-5'],
   ])('rejects %s=%s', (name, value) => {
     expect(() => loadConfig({ [name]: value })).toThrow(ConfigError);
   });

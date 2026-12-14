@@ -14,7 +14,9 @@ import {
   type AppendResult,
   type CompactResult,
   type OpStore,
+  type PresenceUpdate,
   type PushItem,
+  type StoredPresence,
   type SpaceInfo,
   type StoreStats,
 } from './store-types.ts';
@@ -33,6 +35,7 @@ interface Space {
   rejected: Map<string, string>; // id -> reason
   docs: Map<string, DocState>;
   snapshot: Snapshot;
+  presence: Map<string, { firstSeenAt: number; lastSeenAt: number; cursor: number }>;
 }
 
 /**
@@ -53,6 +56,7 @@ export class MemoryStore implements OpStore {
         rejected: new Map(),
         docs: new Map(),
         snapshot: { at: 0, vv: {}, docs: new Map(), folded: 0 },
+        presence: new Map(),
       };
       this.bySpace.set(name, s);
     }
@@ -189,6 +193,36 @@ export class MemoryStore implements OpStore {
   positionBefore(name: string, keep: number): number | null {
     const log = this.space(name).log;
     return log[log.length - 1 - keep]?.pos ?? null;
+  }
+
+  recordPresence(updates: readonly PresenceUpdate[]): void {
+    for (const u of updates) {
+      const presence = this.space(u.space).presence;
+      const cur = presence.get(u.replica);
+      presence.set(
+        u.replica,
+        cur
+          ? {
+              firstSeenAt: Math.min(cur.firstSeenAt, u.at),
+              lastSeenAt: Math.max(cur.lastSeenAt, u.at),
+              cursor: Math.max(cur.cursor, u.cursor),
+            }
+          : { firstSeenAt: u.at, lastSeenAt: u.at, cursor: u.cursor },
+      );
+    }
+  }
+
+  presence(name: string, limit: number): StoredPresence[] {
+    const space = this.space(name);
+    return [...space.presence.entries()]
+      .map(([replica, p]) => ({
+        replica,
+        ...p,
+        pending: space.log.filter((e) => e.pos > p.cursor && e.op.replica !== replica).length,
+        pushed: space.seqs.get(replica) ?? 0,
+      }))
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt || (a.replica < b.replica ? -1 : a.replica > b.replica ? 1 : 0))
+      .slice(0, limit);
   }
 
   replicaSeq(space: string, replica: string): number {

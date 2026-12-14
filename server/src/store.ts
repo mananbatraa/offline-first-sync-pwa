@@ -16,12 +16,24 @@ import {
   type AppendResult,
   type CompactResult,
   type OpStore,
+  type PresenceUpdate,
   type PushItem,
   type SpaceInfo,
+  type StoredPresence,
   type StoreStats,
 } from './store-types.ts';
 
-export type { AppendResult, CompactResult, OpStore, PushItem, Refusal, SpaceInfo, StoreStats } from './store-types.ts';
+export type {
+  AppendResult,
+  CompactResult,
+  OpStore,
+  PresenceUpdate,
+  PushItem,
+  Refusal,
+  SpaceInfo,
+  StoredPresence,
+  StoreStats,
+} from './store-types.ts';
 
 const MAX_SQLITE_VARS = 500;
 
@@ -61,6 +73,17 @@ export class SqliteStore implements OpStore {
         last_seen  INTEGER NOT NULL,
         PRIMARY KEY (space, replica)
       ) STRICT;
+      -- When each device last synced and how far it has been sent; written in
+      -- batches by the presence tracker, read by GET /api/devices.
+      CREATE TABLE IF NOT EXISTS presence (
+        space      TEXT    NOT NULL,
+        replica    TEXT    NOT NULL,
+        first_seen INTEGER NOT NULL,
+        last_seen  INTEGER NOT NULL,
+        cursor     INTEGER NOT NULL,
+        PRIMARY KEY (space, replica)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS presence_recent ON presence (space, last_seen DESC);
       CREATE TABLE IF NOT EXISTS rejected (
         space   TEXT    NOT NULL,
         replica TEXT    NOT NULL,
@@ -312,6 +335,38 @@ export class SqliteStore implements OpStore {
       .prepare('SELECT pos FROM ops WHERE space = ? ORDER BY pos DESC LIMIT 1 OFFSET ?')
       .get(space, keep) as { pos: number } | undefined;
     return row?.pos ?? null;
+  }
+
+  recordPresence(updates: readonly PresenceUpdate[]): void {
+    if (updates.length === 0) return;
+    const upsert = this.db.prepare(
+      `INSERT INTO presence (space, replica, first_seen, last_seen, cursor) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (space, replica) DO UPDATE SET
+         first_seen = MIN(first_seen, excluded.first_seen),
+         last_seen  = MAX(last_seen, excluded.last_seen),
+         cursor     = MAX(cursor, excluded.cursor)`,
+    );
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const u of updates) upsert.run(u.space, u.replica, u.at, u.at, u.cursor);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  presence(space: string, limit: number): StoredPresence[] {
+    return this.db
+      .prepare(
+        `SELECT p.replica AS replica, p.first_seen AS firstSeenAt, p.last_seen AS lastSeenAt, p.cursor AS cursor,
+                (SELECT COUNT(*) FROM ops o
+                  WHERE o.space = p.space AND o.pos > p.cursor AND o.replica <> p.replica) AS pending,
+                COALESCE(r.seq, 0) AS pushed
+         FROM presence p LEFT JOIN replicas r ON r.space = p.space AND r.replica = p.replica
+         WHERE p.space = ? ORDER BY p.last_seen DESC, p.replica LIMIT ?`,
+      )
+      .all(space, limit) as unknown as StoredPresence[];
   }
 
   replicaSeq(space: string, replica: string): number {

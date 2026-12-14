@@ -1,11 +1,13 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { DEFAULT_SPACE, PROTOCOL_VERSION, SPACE_RE, type ServerMessage } from '@ofs/core';
+import { DEFAULT_SPACE, isValidNodeId, PROTOCOL_VERSION, SPACE_RE, type ServerMessage } from '@ofs/core';
 import type { Metrics } from './metrics.ts';
 
 interface Client {
   readonly socket: WebSocket;
+  /** The device behind the socket, when it said (`&replica=`); used only for "online" in the devices list. */
+  readonly replica: string | null;
   alive: boolean;
 }
 
@@ -28,21 +30,22 @@ export class PokeHub {
     this.timer.unref();
   }
 
-  /** Handle an HTTP upgrade for `/ws?space=...`. Returns false if not ours. */
+  /** Handle an HTTP upgrade for `/ws?space=...[&replica=...]`. Returns false if not ours. */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (url.pathname !== '/ws') return false;
     const space = url.searchParams.get('space') || DEFAULT_SPACE;
-    if (!SPACE_RE.test(space)) {
+    const replica = url.searchParams.get('replica');
+    if (!SPACE_RE.test(space) || (replica !== null && !isValidNodeId(replica))) {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return true;
     }
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.add(space, ws));
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.add(space, replica, ws));
     return true;
   }
 
-  private add(space: string, socket: WebSocket): void {
-    const client: Client = { socket, alive: true };
+  private add(space: string, replica: string | null, socket: WebSocket): void {
+    const client: Client = { socket, replica, alive: true };
     let set = this.spaces.get(space);
     if (!set) this.spaces.set(space, (set = new Set()));
     set.add(client);
@@ -62,6 +65,13 @@ export class PokeHub {
       this.send(client, { type: 'poke', head });
       this.metrics.wsPokes.inc();
     }
+  }
+
+  /** Replicas with an open socket in `space`. */
+  onlineReplicas(space: string): Set<string> {
+    const online = new Set<string>();
+    for (const client of this.spaces.get(space) ?? []) if (client.replica !== null) online.add(client.replica);
+    return online;
   }
 
   get clientCount(): number {

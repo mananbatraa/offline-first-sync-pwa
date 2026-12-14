@@ -6,7 +6,7 @@
 set -euo pipefail
 BASE="${1:-http://127.0.0.1:8787}"
 ADMIN_TOKEN="${ADMIN_TOKEN:-}"
-want=10
+want=11
 pass=0
 check() { echo "ok  $1"; pass=$((pass + 1)); }
 
@@ -34,6 +34,9 @@ echo "$retry" | grep -q '"accepted":\["smokeA:1"\]' && check 'idempotent retry'
 
 curl -fsS "$BASE/api/docs?space=smoke" | grep -q '"title":"smoke test"' && check 'materialized docs'
 curl -fsS "$BASE/metrics" | grep -q '^ofs_ops_appended_total' && check metrics
+devices=$(curl -fsS "$BASE/api/devices?space=smoke")
+grep -q '"replica":"smokeA"' <<<"$devices" && grep -q '"replica":"smokeB","firstSeenAt"' <<<"$devices" &&
+  check 'device presence'
 
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' \

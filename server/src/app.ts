@@ -4,11 +4,12 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
-import { DEFAULT_SPACE, docValues, SPACE_RE } from '@ofs/core';
+import { DEFAULT_SPACE, docValues, MAX_DEVICES_LISTED, SPACE_RE, type DevicesResponse } from '@ofs/core';
 import { Compactor } from './compaction.ts';
 import type { Config } from './config.ts';
 import { PokeHub } from './hub.ts';
 import { Metrics } from './metrics.ts';
+import { PresenceTracker } from './presence.ts';
 import type { OpStore } from './store.ts';
 import { BadRequestError, SyncService } from './sync-service.ts';
 
@@ -17,6 +18,7 @@ export interface App {
   readonly metrics: Metrics;
   readonly hub: PokeHub;
   readonly compactor: Compactor;
+  readonly presence: PresenceTracker;
   listen(): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -55,6 +57,7 @@ export function createApp(config: Config, store: OpStore): App {
   const metrics = new Metrics();
   const service = new SyncService(store, { maxClockSkewMs: config.maxClockSkewMs });
   const hub = new PokeHub((space) => store.head(space), metrics, config.heartbeatMs);
+  const presence = new PresenceTracker(store);
   const staticRoot = config.staticDir ? resolve(config.staticDir) : '';
   const compactor = new Compactor(
     store,
@@ -103,6 +106,14 @@ export function createApp(config: Config, store: OpStore): App {
       metrics.snapshotDocsServed.inc({}, outcome.snapshotDocs);
       metrics.syncDuration.observe((performance.now() - started) / 1000);
       if (outcome.appended > 0) hub.poke(outcome.space, response.head);
+      presence.record(outcome.space, outcome.replica, response.cursor, response.serverTime);
+      if (config.presenceFlushMs === 0) {
+        try {
+          presence.flush();
+        } catch (err) {
+          console.error('presence flush failed', err); // the sync itself succeeded
+        }
+      }
       return sendJson(res, 200, response);
     }
 
@@ -153,6 +164,24 @@ export function createApp(config: Config, store: OpStore): App {
       return sendJson(res, 200, { space, collection, head: store.head(space), docs });
     }
 
+    if (path === '/api/devices') {
+      const space = spaceParam(url);
+      presence.flush(); // read what was recorded since the last timed flush too
+      const compactedAt = store.compactedAt(space);
+      const online = hub.onlineReplicas(space);
+      const body: DevicesResponse = {
+        space,
+        head: store.head(space),
+        serverTime: Date.now(),
+        devices: store.presence(space, MAX_DEVICES_LISTED).map((p) => ({
+          ...p,
+          needsSnapshot: p.cursor < compactedAt,
+          online: online.has(p.replica),
+        })),
+      };
+      return sendJson(res, 200, body);
+    }
+
     if (path === '/api/stats') {
       const space = spaceParam(url);
       return sendJson(res, 200, {
@@ -196,17 +225,20 @@ export function createApp(config: Config, store: OpStore): App {
     metrics,
     hub,
     compactor,
+    presence,
     listen: () =>
       new Promise((resolveListen, reject) => {
         server.once('error', reject);
         server.listen(config.port, config.host, () => {
           compactor.start(config.compactIntervalMs);
+          presence.start(config.presenceFlushMs);
           resolveListen(server.address() as AddressInfo);
         });
       }),
     close: () =>
       new Promise((resolveClose) => {
         compactor.stop();
+        presence.stop();
         hub.close();
         server.closeAllConnections();
         server.close(() => resolveClose());

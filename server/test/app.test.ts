@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import type { ServerMessage, SyncResponse } from '@ofs/core';
+import { parseDevicesResponse, type ServerMessage, type SyncResponse } from '@ofs/core';
 import { createApp, type App } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { SqliteStore } from '../src/store.ts';
@@ -136,7 +136,7 @@ describe('HTTP app', () => {
   });
 
   it('refuses WebSocket upgrades on other paths or bad spaces', async () => {
-    for (const path of ['/nope', '/ws?space=BAD!']) {
+    for (const path of ['/nope', '/ws?space=BAD!', '/ws?space=ok&replica=no%20spaces']) {
       const ws = new WebSocket(`${base.replace('http', 'ws')}${path}`);
       const err = await new Promise<Error>((r) => ws.once('error', r));
       expect(err.message).toMatch(/Unexpected server response: (404|400)/);
@@ -222,3 +222,98 @@ async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+describe('devices endpoint', () => {
+  let app: App;
+  let store: SqliteStore;
+  let base: string;
+
+  async function start(env: Record<string, string> = {}): Promise<void> {
+    store = new SqliteStore(':memory:');
+    app = createApp(loadConfig({ PORT: '0', COMPACT_INTERVAL_MS: '0', ...env }), store);
+    base = `http://127.0.0.1:${(await app.listen()).port}`;
+  }
+  afterEach(async () => {
+    await app.close();
+    store.close();
+  });
+
+  const sync = (body: unknown) =>
+    fetch(`${base}/api/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then((r) => r.json() as Promise<SyncResponse>);
+  const devices = async (space = 'default') => {
+    const res = await fetch(`${base}/api/devices?space=${space}`);
+    expect(res.status).toBe(200);
+    const body = parseDevicesResponse(await res.json());
+    expect(body).not.toBeNull();
+    return body!;
+  };
+
+  it('reports each device`s last sync, delivered cursor, backlog and live connection', async () => {
+    await start();
+    expect((await devices()).devices).toEqual([]);
+
+    const laptop = new TestDevice('laptop');
+    const phone = new TestDevice('phone');
+    const before = Date.now();
+    const l1 = await sync(laptop.request([laptop.write('t1', { title: 'a' }), laptop.write('t2', { title: 'b' })]));
+    const p1 = await sync(phone.request([phone.write('t3', { title: 'c' })]));
+    expect(p1.cursor).toBe(3); // phone got laptop's two ops
+    // laptop writes more while the phone is away
+    await sync(laptop.request([laptop.write('t1', { done: true })], l1.cursor));
+
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/ws?replica=laptop`);
+    await new Promise((r) => ws.once('open', r));
+    try {
+      const list = await devices();
+      expect(list.head).toBe(4);
+      expect(list.serverTime).toBeGreaterThanOrEqual(before);
+      expect(list.devices.map((d) => d.replica)).toEqual(['laptop', 'phone']);
+      const [l, p] = list.devices;
+      expect(l).toMatchObject({ cursor: 4, pending: 0, pushed: 3, online: true, needsSnapshot: false });
+      expect(p).toMatchObject({ cursor: 3, pending: 1, pushed: 1, online: false, needsSnapshot: false });
+      expect(l!.firstSeenAt).toBeGreaterThanOrEqual(before);
+      expect(l!.lastSeenAt).toBeGreaterThanOrEqual(p!.lastSeenAt);
+    } finally {
+      ws.close();
+    }
+    await waitFor(() => app.hub.clientCount === 0);
+    expect((await devices()).devices[0]!.online).toBe(false);
+    expect((await devices('other')).devices).toEqual([]);
+    expect((await fetch(`${base}/api/devices?space=BAD!`)).status).toBe(400);
+  });
+
+  it('marks a device behind the compacted log as needing the snapshot', async () => {
+    await start({ ADMIN_TOKEN: 'test-admin-token-0123456789' });
+    const a = new TestDevice('a');
+    const b = new TestDevice('b');
+    await sync(b.request([])); // b seen at cursor 0
+    await sync(
+      a.request([a.write('t1', { title: 'x' }), a.write('t2', { title: 'y' }), a.write('t3', { title: 'z' })]),
+    );
+    await fetch(`${base}/api/admin/compact?retain=1`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-admin-token-0123456789' },
+    });
+    const bInfo = (await devices()).devices.find((d) => d.replica === 'b');
+    expect(bInfo).toMatchObject({ cursor: 0, needsSnapshot: true, pending: 1 });
+  });
+
+  it('writes presence in batches on a timer, and on every sync with PRESENCE_FLUSH_MS=0', async () => {
+    await start({ PRESENCE_FLUSH_MS: '60000' });
+    const a = new TestDevice('a');
+    await sync(a.request([]));
+    expect(store.presence('default', 10)).toEqual([]); // not written yet
+    expect(app.presence.size).toBe(1);
+    expect((await devices()).devices).toHaveLength(1); // the endpoint flushes first
+    await app.close();
+    store.close();
+
+    await start({ PRESENCE_FLUSH_MS: '0' });
+    await sync(a.request([]));
+    expect(store.presence('default', 10)).toHaveLength(1);
+  });
+});

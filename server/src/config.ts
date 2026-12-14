@@ -18,6 +18,8 @@ export interface Config {
   readonly compactMinOps: number;
   /** Bearer token for POST /api/admin/compact; empty disables the endpoint. */
   readonly adminToken: string;
+  /** How often device presence (last sync per device) is written; 0 writes on every sync. */
+  readonly presenceFlushMs: number;
 }
 
 export class ConfigError extends Error {
@@ -56,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     compactRetainOps: int(env, 'COMPACT_RETAIN_OPS', 10_000, 0, 100_000_000),
     compactMinOps: int(env, 'COMPACT_MIN_OPS', 1_000, 1, 100_000_000),
     adminToken: adminToken(env),
+    presenceFlushMs: int(env, 'PRESENCE_FLUSH_MS', 5_000, 0, 3600 * 1000),
   };
 }
 
