@@ -118,3 +118,79 @@ export function parseServerMessage(data: unknown): ServerMessage | null {
   }
   return null;
 }
+
+/**
+ * GET /api/devices?space=...  ->  DevicesResponse
+ *
+ * What the server knows about each device (replica) that has synced in a
+ * space: when it was last heard from, how far through the log the server has
+ * delivered to it, and how much it would download on its next sync. Lets a user
+ * see "Phone: last synced 3 h ago, 12 changes behind" before they trust that a
+ * device they are about to pick up has everything.
+ */
+export interface DevicePresence {
+  readonly replica: string;
+  /** Server time (ms) of the device's first and latest sync request. */
+  readonly firstSeenAt: number;
+  readonly lastSeenAt: number;
+  /** Log position the server has delivered to the device up to. */
+  readonly cursor: number;
+  /** Other devices' operations after `cursor` still in the log (what its next pull downloads). */
+  readonly pending: number;
+  /** The cursor is older than the compacted log: the device will bootstrap from the snapshot. */
+  readonly needsSnapshot: boolean;
+  /** Highest sequence number of the device's own operations the server has. */
+  readonly pushed: number;
+  /** The device has a live-updates connection open right now. */
+  readonly online: boolean;
+}
+
+export interface DevicesResponse {
+  readonly space: string;
+  readonly head: number;
+  readonly serverTime: number;
+  /** Most recently seen first. */
+  readonly devices: readonly DevicePresence[];
+}
+
+export const MAX_DEVICES_LISTED = 200;
+
+const isCount = isHead;
+const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+function parseDevice(data: unknown): DevicePresence | null {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
+  const d = data as Record<string, unknown>;
+  if (typeof d.replica !== 'string' || d.replica === '' || d.replica.length > 64) return null;
+  if (!isTime(d.firstSeenAt) || !isTime(d.lastSeenAt)) return null;
+  if (!isCount(d.cursor) || !isCount(d.pending) || !isCount(d.pushed)) return null;
+  if (typeof d.needsSnapshot !== 'boolean' || typeof d.online !== 'boolean') return null;
+  return {
+    replica: d.replica,
+    firstSeenAt: d.firstSeenAt,
+    lastSeenAt: d.lastSeenAt,
+    cursor: d.cursor,
+    pending: d.pending,
+    needsSnapshot: d.needsSnapshot,
+    pushed: d.pushed,
+    online: d.online,
+  };
+}
+
+/**
+ * Parse a /api/devices response; null when malformed. Malformed device entries
+ * are dropped rather than failing the whole list. Hand-written for the same
+ * bundle-size reason as `parseServerMessage`.
+ */
+export function parseDevicesResponse(data: unknown): DevicesResponse | null {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
+  const r = data as Record<string, unknown>;
+  if (typeof r.space !== 'string' || !SPACE_RE.test(r.space)) return null;
+  if (!isHead(r.head) || !isTime(r.serverTime) || !Array.isArray(r.devices)) return null;
+  const devices: DevicePresence[] = [];
+  for (const item of r.devices.slice(0, MAX_DEVICES_LISTED)) {
+    const d = parseDevice(item);
+    if (d) devices.push(d);
+  }
+  return { space: r.space, head: r.head, serverTime: r.serverTime, devices };
+}
