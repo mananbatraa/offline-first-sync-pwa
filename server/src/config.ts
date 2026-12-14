@@ -16,7 +16,9 @@ export interface Config {
   readonly compactRetainOps: number;
   /** Only compact a space once at least this many operations can be folded. */
   readonly compactMinOps: number;
-  /** Bearer token for POST /api/admin/compact; empty disables the endpoint. */
+  /** Devices seen within this window (ms) keep the log after their cursor; 0 turns the watermark off. */
+  readonly compactDeviceWindowMs: number;
+  /** Bearer token for the /api/admin/* endpoints; empty disables them. */
   readonly adminToken: string;
   /** How often device presence (last sync per device) is written; 0 writes on every sync. */
   readonly presenceFlushMs: number;
@@ -57,6 +59,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     compactIntervalMs: int(env, 'COMPACT_INTERVAL_MS', 5 * 60 * 1000, 0, 24 * 3600 * 1000),
     compactRetainOps: int(env, 'COMPACT_RETAIN_OPS', 10_000, 0, 100_000_000),
     compactMinOps: int(env, 'COMPACT_MIN_OPS', 1_000, 1, 100_000_000),
+    compactDeviceWindowMs: int(env, 'COMPACT_DEVICE_WINDOW_MS', 7 * 24 * 3600 * 1000, 0, 365 * 24 * 3600 * 1000),
     adminToken: adminToken(env),
     presenceFlushMs: int(env, 'PRESENCE_FLUSH_MS', 5_000, 0, 3600 * 1000),
   };

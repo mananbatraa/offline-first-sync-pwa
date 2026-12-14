@@ -15,6 +15,7 @@ describe('loadConfig', () => {
       compactIntervalMs: 300_000,
       compactRetainOps: 10_000,
       compactMinOps: 1_000,
+      compactDeviceWindowMs: 604_800_000,
       adminToken: '',
       presenceFlushMs: 5000,
     });
