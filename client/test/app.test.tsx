@@ -5,6 +5,7 @@ import { docValues } from '@ofs/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { App } from '../src/App.tsx';
 import { localChannel } from '../src/lib/channel.ts';
+import { setDeviceName } from '../src/lib/devices.ts';
 import { SyncController } from '../src/lib/controller.ts';
 import type { Runtime } from '../src/runtime.ts';
 import { engineFor, openDevice, testServer, type TestServer } from './helpers.ts';
@@ -79,7 +80,8 @@ describe('App', () => {
     await user.type(title, 'Oat milk{Enter}');
     await waitFor(() => expect(screen.getByTestId('pending-count').dataset.count).toBe('1'));
 
-    // Meanwhile another device renames it too, later.
+    // Meanwhile another device, which has a name, renames it too, later.
+    await setDeviceName(other, 'Pixel');
     const [doc] = await other.docs('tasks');
     await other.write('tasks', doc!.id, { title: 'Soy milk' }, Date.now() + 1000);
     await engineFor(other, server).sync();
@@ -87,12 +89,40 @@ describe('App', () => {
     await user.click(screen.getByTestId('offline-toggle'));
     await waitFor(() => expect(screen.getByTestId<HTMLInputElement>('task-title').value).toBe('Soy milk'));
     const conflict = await screen.findByTestId('conflict');
-    expect(conflict.textContent).toContain('kept “Soy milk”');
+    expect(conflict.textContent).toContain('kept “Soy milk” from Pixel');
+    expect(conflict.textContent).toContain('from this device');
     expect(conflict.textContent).toContain('overwrote “Oat milk”');
 
     await user.click(within(conflict).getByTestId('conflict-restore'));
     await waitFor(() => expect(screen.getByTestId<HTMLInputElement>('task-title').value).toBe('Oat milk'));
     await waitFor(() => expect(screen.queryByTestId('conflict')).toBeNull());
+    server.close();
+  });
+
+  it('names this device and syncs the name', async () => {
+    const server = testServer();
+    const rt = await runtime('laptop', server);
+    const { replica } = await rt.store.meta();
+    const user = userEvent.setup();
+    render(<App rt={{ ...rt, replica }} />);
+
+    expect(screen.queryByTestId('device-name')).toBeNull();
+    await user.click(screen.getByTestId('device-rename'));
+    await user.type(screen.getByTestId('device-name-input'), '  Work   laptop {Enter}');
+    expect((await screen.findByTestId('device-name')).textContent).toBe('Work laptop');
+    await waitFor(() => expect(screen.getByTestId('pending-count').dataset.count).toBe('0'));
+    expect(server.store.docs('default', 'devices').map((d) => [d.id, docValues(d)])).toEqual([
+      [replica, { name: 'Work laptop' }],
+    ]);
+
+    // Escape cancels; an unchanged name writes nothing.
+    await user.click(screen.getByTestId('device-rename'));
+    await user.type(screen.getByTestId('device-name-input'), ' 2{Escape}');
+    expect(screen.getByTestId('device-name').textContent).toBe('Work laptop');
+    await user.click(screen.getByTestId('device-rename'));
+    await user.type(screen.getByTestId('device-name-input'), '{Enter}');
+    expect(await rt.store.pendingCount()).toBe(0);
+    expect(server.store.replicaSeq('default', replica)).toBe(1);
     server.close();
   });
 });

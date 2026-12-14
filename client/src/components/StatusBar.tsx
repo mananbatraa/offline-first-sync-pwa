@@ -1,4 +1,6 @@
+import { useRef, useState, type FormEvent } from 'react';
 import type { SyncStatus } from '../lib/controller.ts';
+import { DEVICE_NAME_MAX } from '../lib/devices.ts';
 
 const LABELS: Record<SyncStatus['state'], string> = {
   offline: 'Offline',
@@ -10,12 +12,17 @@ const LABELS: Record<SyncStatus['state'], string> = {
 export function StatusBar({
   status,
   replica,
+  deviceName,
+  onRename,
   space,
   onToggleOffline,
   onSyncNow,
 }: {
   status: SyncStatus;
   replica: string;
+  /** This device's friendly name, if it has one. */
+  deviceName: string | null;
+  onRename: (name: string) => Promise<void>;
   space: string;
   onToggleOffline: (offline: boolean) => void;
   onSyncNow: () => void;
@@ -31,7 +38,8 @@ export function StatusBar({
       <div className="brand">
         <h1>Offline Tasks</h1>
         <span className="meta">
-          space <code data-testid="space">{space}</code> · device <code data-testid="replica">{replica}</code>
+          space <code data-testid="space">{space}</code> · device{' '}
+          <DeviceName replica={replica} name={deviceName} onRename={onRename} />
         </span>
       </div>
       <div className="sync">
@@ -63,5 +71,71 @@ export function StatusBar({
         </p>
       )}
     </header>
+  );
+}
+
+/** This device's name (or replica id), editable in place. */
+function DeviceName({
+  replica,
+  name,
+  onRename,
+}: {
+  replica: string;
+  name: string | null;
+  onRename: (name: string) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  // Enter submits and unmounts the input, which can also fire blur: save once.
+  const closed = useRef(false);
+
+  if (editing) {
+    const submit = (e: FormEvent) => {
+      e.preventDefault();
+      if (closed.current) return;
+      closed.current = true;
+      setEditing(false);
+      if (draft.trim() && draft.trim() !== name) void onRename(draft);
+    };
+    return (
+      <form className="device-form" onSubmit={submit}>
+        <input
+          aria-label="Device name"
+          value={draft}
+          maxLength={DEVICE_NAME_MAX}
+          placeholder="e.g. Work laptop"
+          autoFocus
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={submit}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              closed.current = true;
+              setEditing(false);
+            }
+          }}
+          data-testid="device-name-input"
+        />
+      </form>
+    );
+  }
+  return (
+    <>
+      {name !== null && <strong data-testid="device-name">{name}</strong>}{' '}
+      <code data-testid="replica" title="Replica id: this browser profile's identity in the operation log">
+        {replica}
+      </code>{' '}
+      <button
+        type="button"
+        className="link"
+        onClick={() => {
+          setDraft(name ?? '');
+          closed.current = false;
+          setEditing(true);
+        }}
+        data-testid="device-rename"
+      >
+        {name === null ? 'name this device' : 'rename'}
+      </button>
+    </>
   );
 }

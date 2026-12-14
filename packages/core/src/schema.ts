@@ -22,6 +22,14 @@ export interface Task {
 
 export const TITLE_MAX = 200;
 export const NOTES_MAX = 4000;
+export const DEVICE_NAME_MAX = 40;
+
+/**
+ * Device names: one document per replica (document id = replica id) with a
+ * `name` field, so the conflicts panel can say "kept from Work laptop" instead
+ * of a replica id. Only the device itself may write its document.
+ */
+export const DEVICES = 'devices';
 
 type FieldValidator = (value: JsonValue) => string | null;
 
@@ -29,6 +37,14 @@ const isString =
   (max: number): FieldValidator =>
   (v) =>
     typeof v !== 'string' ? 'must be a string' : v.length > max ? `must be at most ${max} characters` : null;
+const isDeviceName: FieldValidator = (v) => {
+  if (typeof v !== 'string') return 'must be a string';
+  if (v.trim() !== v || v === '') return 'must be non-empty with no leading or trailing spaces';
+  if ([...v].length > DEVICE_NAME_MAX) return `must be at most ${DEVICE_NAME_MAX} characters`;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(v)) return 'must not contain control characters';
+  return null;
+};
 const isBool: FieldValidator = (v) => (typeof v === 'boolean' ? null : 'must be a boolean');
 
 export const COLLECTIONS: Readonly<Record<string, Readonly<Record<string, FieldValidator>>>> = {
@@ -40,7 +56,22 @@ export const COLLECTIONS: Readonly<Record<string, Readonly<Record<string, FieldV
     deleted: isBool,
     createdAt: (v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? null : 'must be a timestamp in ms'),
   },
+  [DEVICES]: {
+    name: isDeviceName,
+  },
 };
+
+/** Documents only one replica may write: a device names only itself. Null when allowed. */
+export function validateAuthor(collection: string, docId: string, replica: string): string | null {
+  if (collection === DEVICES && docId !== replica) return 'a device may only name itself';
+  return null;
+}
+
+/** The device's name from its merged field values, or null when unset or invalid. */
+export function deviceName(values: Readonly<Record<string, JsonValue>>): string | null {
+  const name = values.name;
+  return name !== undefined && isDeviceName(name) === null ? (name as string) : null;
+}
 
 /** Returns a list of human-readable problems; empty when the fields are valid. */
 export function validateFields(collection: string, fields: Readonly<Record<string, JsonValue>>): string[] {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { encodeHlc } from '../src/hlc.ts';
 import { MAX_OPS_PER_REQUEST, parseServerMessage, PROTOCOL_VERSION } from '../src/protocol.ts';
 import { formatZodError, opSchema, serverMessageSchema, syncRequestSchema } from '../src/validation.ts';
-import { toTask, validateFields, TITLE_MAX } from '../src/schema.ts';
+import { deviceName, DEVICE_NAME_MAX, DEVICES, toTask, validateFields, TITLE_MAX } from '../src/schema.ts';
 import type { Op } from '../src/ops.ts';
 
 function op(seq: number, overrides: Partial<Op> = {}): Op {
@@ -38,10 +38,37 @@ describe('opSchema', () => {
     ['empty fields', { fields: {} }, /at least one field/],
     ['bad doc id', { docId: '../etc' }, /invalid document id/],
     ['extra key', { extra: 1 }, /Unrecognized key/i],
+    ['naming another device', { collection: DEVICES, docId: 'dev2', fields: { name: 'Phone' } }, /only name itself/],
+    ['blank device name', { collection: DEVICES, docId: 'dev1', fields: { name: ' ' } }, /non-empty/],
+    ['padded device name', { collection: DEVICES, docId: 'dev1', fields: { name: ' Phone' } }, /leading or trailing/],
+    ['control char in device name', { collection: DEVICES, docId: 'dev1', fields: { name: 'a\nb' } }, /control/],
+    [
+      'too long device name',
+      { collection: DEVICES, docId: 'dev1', fields: { name: 'x'.repeat(DEVICE_NAME_MAX + 1) } },
+      /at most 40/,
+    ],
   ])('rejects %s', (_name, overrides, message) => {
     const result = opSchema.safeParse({ ...op(2), ...overrides });
     expect(result.success).toBe(false);
     expect(formatZodError(result.error!)).toMatch(message);
+  });
+});
+
+describe('device names', () => {
+  it('lets a device name itself', () => {
+    expect(
+      opSchema.safeParse(op(2, { collection: DEVICES, docId: 'dev1', fields: { name: 'Work laptop' } })).success,
+    ).toBe(true);
+    // Length counts characters, not UTF-16 units.
+    const emoji = '📱'.repeat(DEVICE_NAME_MAX);
+    expect(validateFields(DEVICES, { name: emoji })).toEqual([]);
+  });
+
+  it('reads a valid name and ignores anything else', () => {
+    expect(deviceName({ name: 'Phone' })).toBe('Phone');
+    expect(deviceName({})).toBeNull();
+    expect(deviceName({ name: 42 })).toBeNull();
+    expect(deviceName({ name: '' })).toBeNull();
   });
 });
 

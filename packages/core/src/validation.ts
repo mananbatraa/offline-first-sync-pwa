@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isValidHlc, isValidNodeId } from './hlc.ts';
 import { opId, type JsonValue } from './ops.ts';
-import { validateFields } from './schema.ts';
+import { validateAuthor, validateFields } from './schema.ts';
 import {
   DEFAULT_SPACE,
   MAX_FIELD_BYTES,
@@ -50,6 +50,8 @@ export const opSchema = z
     if ((op.deps[op.replica] ?? 0) !== op.seq - 1) {
       ctx.addIssue({ code: 'custom', message: 'deps must include the replica`s own previous op', path: ['deps'] });
     }
+    const author = validateAuthor(op.collection, op.docId, op.replica);
+    if (author) ctx.addIssue({ code: 'custom', message: author, path: ['docId'] });
     for (const problem of validateFields(op.collection, op.fields)) {
       ctx.addIssue({ code: 'custom', message: problem, path: ['fields'] });
     }

@@ -1,4 +1,5 @@
 import type { JsonValue, Task } from '@ofs/core';
+import { describeDevice, type DeviceNames } from '../lib/devices.ts';
 import type { StoredConflict, StoredRejection } from '../lib/local-store.ts';
 
 const show = (v: JsonValue) => (typeof v === 'string' ? `“${v}”` : JSON.stringify(v));
@@ -8,6 +9,7 @@ export function ConflictsPanel({
   rejections,
   tasks,
   replica,
+  devices,
   onRestore,
   onDismiss,
   onClear,
@@ -16,13 +18,14 @@ export function ConflictsPanel({
   rejections: StoredRejection[];
   tasks: Task[];
   replica: string;
+  devices: DeviceNames;
   onRestore: (c: StoredConflict) => Promise<void>;
   onDismiss: (c: StoredConflict) => Promise<void>;
   onClear: () => Promise<void>;
 }) {
   if (conflicts.length === 0 && rejections.length === 0) return null;
   const titleOf = (id: string) => tasks.find((t) => t.id === id)?.title ?? id;
-  const who = (r: string) => (r === replica ? 'this device' : `device ${r.slice(0, 6)}`);
+  const who = (r: string) => describeDevice(r, replica, devices);
   return (
     <aside className="conflicts" data-testid="conflicts">
       {conflicts.length > 0 && (

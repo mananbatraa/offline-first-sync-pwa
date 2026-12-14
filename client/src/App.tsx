@@ -5,6 +5,7 @@ import { NewTask } from './components/NewTask.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
 import { TaskItem } from './components/TaskItem.tsx';
 import { UpdateBanner } from './components/UpdateBanner.tsx';
+import { setDeviceName } from './lib/devices.ts';
 import type { StoredConflict } from './lib/local-store.ts';
 import type { UpdateStore } from './lib/sw-update.ts';
 import { createTask, TASKS, updateTask, type TaskPatch } from './lib/tasks.ts';
@@ -28,7 +29,7 @@ function visible(tasks: Task[], filter: Filter): Task[] {
 }
 
 export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
-  const { tasks, conflicts, rejections, status, reload } = useAppData(rt);
+  const { tasks, conflicts, rejections, devices, status, reload } = useAppData(rt);
   const [filter, setFilter] = useState<Filter>('all');
   const [error, setError] = useState<string | null>(null);
 
@@ -63,6 +64,8 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
       <StatusBar
         status={status}
         replica={rt.replica}
+        deviceName={devices.get(rt.replica) ?? null}
+        onRename={(name: string) => run(() => setDeviceName(rt.store, name))}
         space={rt.space}
         onToggleOffline={(offline) => {
           persistForcedOffline(offline);
@@ -109,6 +112,7 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
           rejections={rejections}
           tasks={tasks}
           replica={rt.replica}
+          devices={devices}
           onRestore={(c: StoredConflict) =>
             run(async () => {
               await rt.store.write(TASKS, c.docId, { [c.field]: c.discarded.value });

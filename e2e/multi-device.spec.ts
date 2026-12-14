@@ -33,6 +33,11 @@ test('concurrent offline edits merge per field and the overwritten value is reco
   const phone = await device(browser, space);
   await addTask(laptop, 'Milk');
   await expect(task(phone, 'Milk')).toBeVisible();
+  await phone.getByTestId('device-rename').click();
+  await phone.getByTestId('device-name-input').fill('Phone');
+  await phone.getByTestId('device-name-input').press('Enter');
+  await expect(phone.getByTestId('device-name')).toHaveText('Phone');
+  await expectSynced(phone);
 
   await laptop.context().setOffline(true);
   await phone.context().setOffline(true);
@@ -62,8 +67,8 @@ test('concurrent offline edits merge per field and the overwritten value is reco
 
   // The laptop's title lost: it is listed as a conflict and can be restored.
   const conflict = laptop.getByTestId('conflict');
-  await expect(conflict).toContainText('kept “Soy milk”');
-  await expect(conflict).toContainText('overwrote “Oat milk”');
+  await expect(conflict).toContainText('kept “Soy milk” from Phone');
+  await expect(conflict).toContainText('overwrote “Oat milk” from this device');
   await conflict.getByTestId('conflict-restore').click();
   await expect(task(phone, 'Oat milk')).toBeVisible();
   await expect(laptop.getByTestId('conflict')).toHaveCount(0);

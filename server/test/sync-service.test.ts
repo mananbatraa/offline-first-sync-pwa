@@ -68,6 +68,16 @@ describe('SyncService', () => {
     expect(res.repairs.map(docValues)).toEqual([{ title: 'ok', done: true }]);
   });
 
+  it('lets a device name only itself', () => {
+    const a = new TestDevice('a', () => NOW);
+    const own = a.write('a', { name: 'Work laptop' }, 'devices');
+    const other = a.write('b', { name: 'Not mine' }, 'devices');
+    const res = service.sync(a.request([own, other])).response;
+    expect(res.accepted).toEqual(['a:1']);
+    expect(res.rejected).toEqual([{ id: 'a:2', reason: expect.stringMatching(/a device may only name itself/) }]);
+    expect(store.docs('default', 'devices').map((d) => [d.id, docValues(d)])).toEqual([['a', { name: 'Work laptop' }]]);
+  });
+
   it('refuses ops from a clock too far in the future', () => {
     const a = new TestDevice('a', () => NOW + 10 * 60_000);
     const res = service.sync(a.request([a.write('t1', { title: 'from the future' })])).response;

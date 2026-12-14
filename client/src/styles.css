@@ -266,3 +266,20 @@ footer {
   font-size: 0.9rem;
   z-index: 10;
 }
+button.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.device-form {
+  display: inline;
+}
+.device-form input {
+  font-size: inherit;
+  padding: 1px 4px;
+  width: 14em;
+}
