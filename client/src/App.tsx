@@ -4,7 +4,9 @@ import { ConflictsPanel } from './components/ConflictsPanel.tsx';
 import { NewTask } from './components/NewTask.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
 import { TaskItem } from './components/TaskItem.tsx';
+import { UpdateBanner } from './components/UpdateBanner.tsx';
 import type { StoredConflict } from './lib/local-store.ts';
+import type { UpdateStore } from './lib/sw-update.ts';
 import { createTask, TASKS, updateTask, type TaskPatch } from './lib/tasks.ts';
 import { persistForcedOffline, type Runtime } from './runtime.ts';
 import { useAppData } from './useAppData.ts';
@@ -25,7 +27,7 @@ function visible(tasks: Task[], filter: Filter): Task[] {
   }
 }
 
-export function App({ rt }: { rt: Runtime }) {
+export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
   const { tasks, conflicts, rejections, status, reload } = useAppData(rt);
   const [filter, setFilter] = useState<Filter>('all');
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function App({ rt }: { rt: Runtime }) {
           }}
         />
       </main>
+      {updates && <UpdateBanner updates={updates} />}
       <footer>
         Changes are stored on this device first and synced through an operation log. Open this page in another browser
         or device with the same <code>?space=</code> to see them sync.

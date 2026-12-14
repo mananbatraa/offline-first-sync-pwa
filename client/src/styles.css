@@ -249,3 +249,20 @@ footer {
   padding: 24px;
   color: var(--bad);
 }
+.update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 32px);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--text);
+  color: #fff;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
+  font-size: 0.9rem;
+  z-index: 10;
+}

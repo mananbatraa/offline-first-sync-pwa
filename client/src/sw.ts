@@ -9,9 +9,12 @@ import { BACKGROUND_SYNC_PREFIX, lockName } from './lib/names.ts';
 
 declare const self: ServiceWorkerGlobalScope & { __WB_MANIFEST: (string | { url: string; revision: string | null })[] };
 
-// A new version takes over open tabs right away. The app is a single bundle that
-// is fully precached, so an old tab never asks for assets that no longer exist.
-void self.skipWaiting();
+// The first install claims open tabs right away, so even the first visit works
+// offline and can use Background Sync. A later version does not skip waiting:
+// it waits until the user clicks Reload in the "new version" banner (the page
+// posts SKIP_WAITING, below) or every tab of the old version is closed, so a
+// running page never has its code and precache swapped underneath it.
+// See src/lib/sw-update.ts.
 clientsClaim();
 
 // App shell: every build asset is precached, so the app opens with no network.
