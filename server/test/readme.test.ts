@@ -61,6 +61,6 @@ describe('README HTTP API table', () => {
   });
 
   it.each(routes)('documents %s', (route) => {
-    expect(api).toMatch(new RegExp(`\`(GET|POST) ${route.replace(/[/.]/g, '\\$&')}[?\`]`));
+    expect(api).toMatch(new RegExp(`\`(GET|POST|DELETE) ${route.replace(/[/.]/g, '\\$&')}[?\`]`));
   });
 });

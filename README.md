@@ -177,6 +177,25 @@ therefore compacts each space in the background (`COMPACT_INTERVAL_MS`): it keep
 as of log position `at`, plus the version vector of every folded operation), deleting those log
 entries, all in one SQLite transaction.
 
+**Devices in active use are never pushed onto the snapshot path.** Retaining a fixed number of ops is
+not enough on its own: a phone that synced this morning, on a busy space, could find its cursor folded
+away and have to download every document again. So the fold also stops at the lowest cursor among
+devices seen within `COMPACT_DEVICE_WINDOW_MS` (default 7 days), read from the device presence table
+(`compactionPoint` in `server/src/compaction.ts`; the job flushes buffered presence first). A device
+that has not synced for longer than the window stops holding the log back, and an admin can drop a
+retired device right away with `DELETE /api/admin/devices`. The log stays bounded: every device in the
+window advances its cursor on each sync, so what is held back is at most a week of writes. The explicit
+`POST /api/admin/compact` ignores the watermark, because an operator asked for that fold.
+
+```mermaid
+flowchart LR
+  subgraph log["Operation log of one space (positions)"]
+    direction LR
+    F["1 … 25<br/>folded into the snapshot"] --> H["26 … 40<br/>held: phone (seen 2 h ago) is at 25"] --> R["41 … 50<br/>COMPACT_RETAIN_OPS newest"]
+  end
+  O["old laptop, seen 3 weeks ago, at 3<br/>outside the window: not counted"] -.-> F
+```
+
 ```mermaid
 sequenceDiagram
   participant N as New or long-offline device
@@ -243,34 +262,36 @@ docker compose up --build                 # http://localhost:8787, log stored in
 
 ### Configuration
 
-| Variable              | Default        | Meaning                                                                    |
-| --------------------- | -------------- | -------------------------------------------------------------------------- |
-| `HOST`                | `127.0.0.1`    | Interface to bind (`0.0.0.0` in the Docker image).                         |
-| `PORT`                | `8787`         | HTTP / WebSocket port.                                                     |
-| `DB_PATH`             | `data/sync.db` | SQLite file for the operation log, or `:memory:`.                          |
-| `STATIC_DIR`          | (empty)        | Built PWA to serve (`client/dist`); empty serves the API only.             |
-| `MAX_BODY_BYTES`      | `2097152`      | Largest accepted request body.                                             |
-| `MAX_CLOCK_SKEW_MS`   | `300000`       | Refuse ops stamped further than this ahead of the server clock.            |
-| `WS_HEARTBEAT_MS`     | `30000`        | WebSocket ping interval; dead sockets are dropped.                         |
-| `LOG_REQUESTS`        | `false`        | Log one line per HTTP request.                                             |
-| `COMPACT_INTERVAL_MS` | `300000`       | How often to compact the log; `0` turns background compaction off.         |
-| `COMPACT_RETAIN_OPS`  | `10000`        | Newest operations per space that always stay in the log.                   |
-| `COMPACT_MIN_OPS`     | `1000`         | Compact a space only once at least this many ops can be folded.            |
-| `ADMIN_TOKEN`         | (empty)        | Bearer token for `POST /api/admin/compact` (16+ chars); empty disables it. |
-| `PRESENCE_FLUSH_MS`   | `5000`         | How often device presence is written to SQLite; `0` writes on every sync.  |
+| Variable                   | Default        | Meaning                                                                              |
+| -------------------------- | -------------- | ------------------------------------------------------------------------------------ |
+| `HOST`                     | `127.0.0.1`    | Interface to bind (`0.0.0.0` in the Docker image).                                   |
+| `PORT`                     | `8787`         | HTTP / WebSocket port.                                                               |
+| `DB_PATH`                  | `data/sync.db` | SQLite file for the operation log, or `:memory:`.                                    |
+| `STATIC_DIR`               | (empty)        | Built PWA to serve (`client/dist`); empty serves the API only.                       |
+| `MAX_BODY_BYTES`           | `2097152`      | Largest accepted request body.                                                       |
+| `MAX_CLOCK_SKEW_MS`        | `300000`       | Refuse ops stamped further than this ahead of the server clock.                      |
+| `WS_HEARTBEAT_MS`          | `30000`        | WebSocket ping interval; dead sockets are dropped.                                   |
+| `LOG_REQUESTS`             | `false`        | Log one line per HTTP request.                                                       |
+| `COMPACT_INTERVAL_MS`      | `300000`       | How often to compact the log; `0` turns background compaction off.                   |
+| `COMPACT_RETAIN_OPS`       | `10000`        | Newest operations per space that always stay in the log.                             |
+| `COMPACT_MIN_OPS`          | `1000`         | Compact a space only once at least this many ops can be folded.                      |
+| `COMPACT_DEVICE_WINDOW_MS` | `604800000`    | Devices seen within this window keep the log after their cursor; `0` turns that off. |
+| `ADMIN_TOKEN`              | (empty)        | Bearer token for the `/api/admin/*` endpoints (16+ chars); empty disables them.      |
+| `PRESENCE_FLUSH_MS`        | `5000`         | How often device presence is written to SQLite; `0` writes on every sync.            |
 
 ### HTTP API
 
-| Endpoint                                   | Purpose                                                                                                  |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `POST /api/sync`                           | Push outbox + pull others' ops after `cursor` (see `packages/core/src/protocol.ts`).                     |
-| `GET /ws?space=…&replica=…`                | WebSocket; server sends `hello` and `poke {head}` (receive-only). `replica` marks the device online.     |
-| `GET /api/devices?space=…`                 | Devices seen in the space: first/last sync, delivered cursor, pending ops, needs snapshot, online.       |
-| `GET /api/docs?space=…&collection=tasks`   | Merged documents, with per-field winners (debugging, tests).                                             |
-| `GET /api/stats?space=…`                   | Log head, snapshot position, store counts, WebSocket clients.                                            |
-| `POST /api/admin/compact?space=…&retain=N` | Compact now, keeping the newest `N` ops (default 0). Needs `Authorization: Bearer $ADMIN_TOKEN`.         |
-| `GET /metrics`                             | Prometheus metrics (requests, ops appended/duplicate/rejected/compacted, snapshot docs served, latency). |
-| `GET /healthz`                             | Liveness.                                                                                                |
+| Endpoint                                      | Purpose                                                                                                      |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `POST /api/sync`                              | Push outbox + pull others' ops after `cursor` (see `packages/core/src/protocol.ts`).                         |
+| `GET /ws?space=…&replica=…`                   | WebSocket; server sends `hello` and `poke {head}` (receive-only). `replica` marks the device online.         |
+| `GET /api/devices?space=…`                    | Devices seen in the space: first/last sync, delivered cursor, pending ops, needs snapshot, online.           |
+| `GET /api/docs?space=…&collection=tasks`      | Merged documents, with per-field winners (debugging, tests).                                                 |
+| `GET /api/stats?space=…`                      | Log head, snapshot position, store counts, WebSocket clients.                                                |
+| `POST /api/admin/compact?space=…&retain=N`    | Compact now, keeping the newest `N` ops (default 0). Needs `Authorization: Bearer $ADMIN_TOKEN`.             |
+| `DELETE /api/admin/devices?space=…&replica=…` | Forget a device: it leaves the devices list and stops holding back compaction (404 if unknown). Admin token. |
+| `GET /metrics`                                | Prometheus metrics (requests, ops appended/duplicate/rejected/compacted, snapshot docs served, latency).     |
+| `GET /healthz`                                | Liveness.                                                                                                    |
 
 ## Tests
 
@@ -280,15 +301,15 @@ npx playwright test      # end-to-end against the production build (run npm run 
 npm run lint && npm run typecheck && npm run format:check
 ```
 
-| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------ | ----: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (vitest) |    96 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries.                                                                                                                                                                                                                                                                                    |
-| `server` (vitest)        |   127 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer; HTTP errors (400/401/405/413/415), admin endpoint, static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route).                                                                                                                                              |
-| `client` (vitest)        |    70 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update).                        |
-| Playwright (Chromium)    |    11 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs. |
+| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------ | ----: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core` (vitest) |    96 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries.                                                                                                                                                                                                                                                                                                |
+| `server` (vitest)        |   145 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer, including the device watermark (recently seen devices hold the fold at their cursor, old ones do not, minOps still applies); HTTP errors (400/401/405/413/415), admin endpoints (compact, forget a device), static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route). |
+| `client` (vitest)        |    70 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update).                                    |
+| Playwright (Chromium)    |    11 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs.             |
 
 CI (GitHub Actions) runs lint, format, type-check, unit tests, build and the bundle budget, then the Playwright suite,
-then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (13 checks,
+then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (14 checks,
 including compaction and a snapshot bootstrap, then a restart to check the log and the snapshot survive
 on the volume).
 
@@ -335,7 +356,9 @@ number of edits per document, which is exactly what a long-lived task list accum
   (the response cursor), not the one the device confirmed, so a device that loses a response looks
   caught up a little early; its next sync corrects it. Presence is kept in memory between flushes, so a
   crash loses at most `PRESENCE_FLUSH_MS` of "last seen" updates, and stored times and cursors only move
-  forward, so a late flush cannot rewind them. Counting a device's pending ops is one indexed range
+  forward, so a late flush cannot rewind them. The compaction watermark uses the same delivered cursor,
+  so a device that lost its last response can still find its real position folded; it then takes the
+  snapshot path, which is slower but just as correct. Counting a device's pending ops is one indexed range
   count per device (the list is capped at 200 devices).
 - **Security.** Spaces are not authenticated: anyone who knows a space id can read and write it. A real
   deployment would put the sync endpoint behind auth and map users to spaces. The server does validate

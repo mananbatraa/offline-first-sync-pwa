@@ -126,9 +126,36 @@ Test status (all passing locally):
 - Playwright 11 e2e, 66/66 with `--repeat-each 6 --workers 4`.
 - eslint, prettier, tsc clean; bundle 78.2 / 10.4 KiB gzip (budget 92 / 13). smoke.sh 13/13.
 
+Next steps (as of run 4; see run 5 below for the current list).
+
+## Run 5 (Dec 14, 4:40 PM): compaction watermark for active devices, forget device
+
+Done:
+
+- Stores (SQLite + memory, shared contract): `oldestActiveCursor(space, seenSince)` (uses the
+  `presence_recent` index), `opsUpTo(space, pos)`, `forgetDevice(space, replica)`.
+- `compactionPoint` in `server/src/compaction.ts`: fold up to the `COMPACT_RETAIN_OPS` point, lowered to
+  the lowest cursor of devices seen within `COMPACT_DEVICE_WINDOW_MS` (default 7 days, 0 = off); skip
+  when nothing new would be folded or the held fold is under `COMPACT_MIN_OPS`. Results carry
+  `heldForDevices` (logged). `Compactor` takes a `beforeRun` hook; the app flushes buffered presence
+  there so the watermark sees the latest cursors. The explicit admin compact ignores the watermark.
+- `DELETE /api/admin/devices?space=…&replica=…` (admin token; 404/405/401/400 checks; flushes presence
+  first so a buffered sync is forgotten too; 404 with `forgotten: false` for an unknown device).
+  Shared `requireAdmin` for both admin routes.
+- README: watermark section with a Mermaid diagram, env var + API rows, presence caveat (delivered
+  cursor can be early, then the device takes the snapshot path). README drift test now accepts DELETE.
+- smoke.sh: 14 checks (forget device).
+
+Test status (all passing locally):
+
+- core 96, server 145, client 70 vitest (311 unit/integration).
+- Playwright 11 e2e, 22/22 with `--repeat-each 2 --workers 4`.
+- eslint, prettier, tsc clean; bundle 78.2 / 10.4 KiB gzip (budget 92 / 13). smoke.sh 14/14 against
+  the built server.
+
 Next steps:
 
 1. Final polish run (Dec 14 10:40 PM): new screenshots (Devices panel, device names in the conflicts
    panel, update banner) with `scripts/screenshots.mjs`; re-check README numbers; CI green.
-2. Optional: "forget device" (admin) to drop stale presence rows; compaction watermark that keeps ops
-   recently-seen devices still need.
+2. Optional: show "held for devices" as a metric; a "forget" button in the Devices panel would need
+   auth, so it stays an admin API.
