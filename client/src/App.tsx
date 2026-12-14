@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Priority, Task } from '@ofs/core';
 import { ConflictsPanel } from './components/ConflictsPanel.tsx';
+import { DevicesPanel } from './components/DevicesPanel.tsx';
 import { NewTask } from './components/NewTask.tsx';
 import { StatusBar } from './components/StatusBar.tsx';
 import { TaskItem } from './components/TaskItem.tsx';
@@ -128,6 +129,15 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
             await reload();
           }}
         />
+        {rt.fetchDevices && (
+          <DevicesPanel
+            fetchDevices={rt.fetchDevices}
+            replica={rt.replica}
+            names={devices}
+            refreshKey={status.lastSyncAt}
+            canReach={status.state !== 'offline'}
+          />
+        )}
       </main>
       {updates && <UpdateBanner updates={updates} />}
       <footer>

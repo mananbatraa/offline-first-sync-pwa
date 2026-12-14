@@ -283,3 +283,40 @@ button.link {
   padding: 1px 4px;
   width: 14em;
 }
+.devices {
+  margin-top: 20px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 0.9rem;
+}
+.devices .dot {
+  display: inline-block;
+  color: var(--muted);
+}
+.devices .dot-live {
+  color: var(--ok);
+}
+.devices summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.devices summary .hint {
+  font-weight: normal;
+}
+.devices ul {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+}
+.devices li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+}
+.devices .device-detail {
+  color: var(--muted);
+}

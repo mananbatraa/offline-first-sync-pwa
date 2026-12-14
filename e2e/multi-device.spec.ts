@@ -90,3 +90,47 @@ test('tabs of one device share data instantly, even offline', async ({ context, 
   await expectSynced(tab1);
   await expectSynced(tab2);
 });
+
+test('the devices panel shows which device is online and what each still has to download', async ({
+  browser,
+  space,
+  request,
+}) => {
+  const laptop = await device(browser, space);
+  const phone = await device(browser, space);
+  await phone.getByTestId('device-rename').click();
+  await phone.getByTestId('device-name-input').fill('Phone');
+  await phone.getByTestId('device-name-input').press('Enter');
+  await expectSynced(phone);
+  const phoneId = (await phone.getByTestId('replica').textContent())!;
+  const laptopId = (await laptop.getByTestId('replica').textContent())!;
+
+  // The phone switches to working offline; the laptop keeps writing.
+  await phone.getByTestId('offline-toggle').check();
+  await expect(phone.getByTestId('sync-status')).toHaveAttribute('data-state', 'offline');
+  await addTask(laptop, 'Renew passport');
+  await addTask(laptop, 'Pay rent');
+  await expectSynced(laptop);
+
+  await laptop.getByText(/^Devices/).click();
+  const row = (page: Page, replica: string) => page.locator(`[data-testid="device-row"][data-replica="${replica}"]`);
+  await expect(row(laptop, laptopId)).toContainText('This device');
+  await expect(row(laptop, laptopId)).toHaveAttribute('data-online', 'true');
+  await expect(row(laptop, phoneId)).toContainText('Phone');
+  await expect(row(laptop, phoneId)).toHaveAttribute('data-online', 'false');
+  await expect(row(laptop, phoneId).getByTestId('device-backlog')).toHaveText('2 changes to download');
+
+  // The API says the same.
+  const res = await request.get(`/api/devices?space=${space}`);
+  const body = (await res.json()) as { devices: { replica: string; pending: number; online: boolean }[] };
+  expect(body.devices.find((d) => d.replica === phoneId)).toMatchObject({ pending: 2, online: false });
+
+  // Back online, the phone catches up; the laptop's open panel shows it after its next refresh.
+  await phone.getByTestId('offline-toggle').uncheck();
+  await expect(task(phone, 'Pay rent')).toBeVisible();
+  await expectSynced(phone);
+  await expect(phone.getByTestId('sync-status').locator('.dot-live')).toHaveCount(1); // socket open again
+  await laptop.getByTestId('sync-now').click();
+  await expect(row(laptop, phoneId).getByTestId('device-backlog')).toHaveText('up to date');
+  await expect(row(laptop, phoneId)).toHaveAttribute('data-online', 'true');
+});
