@@ -14,6 +14,14 @@ const add = async (p, t, prio = 'normal') => {
   await p.getByTestId('new-task-priority').selectOption(prio);
   await p.getByTestId('new-task-input').press('Enter');
 };
+const nameDevice = async (p, name) => {
+  await p.getByTestId('device-rename').click();
+  await p.getByTestId('device-name-input').fill(name);
+  await p.getByTestId('device-name-input').press('Enter');
+  await p.getByTestId('device-name').waitFor();
+};
+await nameDevice(a, 'Laptop');
+await nameDevice(b, 'Phone');
 await add(a, 'Book train tickets', 'high');
 await add(a, 'Buy milk');
 await add(a, 'Water the plants', 'low');
@@ -36,4 +44,14 @@ await b.context().setOffline(false);
 await a.getByTestId('conflict').waitFor();
 await a.waitForTimeout(300);
 await a.screenshot({ path: 'docs/conflict.png' });
+// Devices panel: the phone drops offline again and misses one new task.
+await b.locator('[data-testid=pending-count][data-count="0"]').waitFor({ state: 'attached' });
+await b.context().setOffline(true);
+await add(a, 'Call the plumber');
+await a.getByTestId('conflicts-clear').click();
+await a.locator('[data-testid=devices] summary').click();
+await a.locator('[data-testid=device-row]').nth(1).waitFor();
+await a.locator('[data-testid=device-row][data-pending="1"]').waitFor();
+await a.waitForTimeout(300);
+await a.screenshot({ path: 'docs/devices.png' });
 await browser.close();
