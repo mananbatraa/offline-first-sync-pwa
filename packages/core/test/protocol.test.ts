@@ -114,7 +114,14 @@ describe('syncRequestSchema', () => {
 describe('task schema', () => {
   it('validates fields', () => {
     expect(
-      validateFields('tasks', { title: 'a', done: true, priority: 'high', notes: '', deleted: false, createdAt: 5 }),
+      validateFields('tasks', {
+        title: 'a',
+        done: true,
+        priority: 'high',
+        notes: { ins: [{ a: null, s: 'n' }] },
+        deleted: false,
+        createdAt: 5,
+      }),
     ).toEqual([]);
     expect(validateFields('tasks', { createdAt: -1 })).toEqual(['createdAt must be a timestamp in ms']);
   });

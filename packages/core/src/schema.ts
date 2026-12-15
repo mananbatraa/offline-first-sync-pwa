@@ -1,4 +1,5 @@
 import type { JsonValue } from './ops.ts';
+import { checkTextDelta, textValue } from './text.ts';
 
 /**
  * Field-level schema for the documents the app syncs. The server validates every
@@ -45,12 +46,17 @@ const isDeviceName: FieldValidator = (v) => {
   if (/[\u0000-\u001f\u007f]/.test(v)) return 'must not contain control characters';
   return null;
 };
+/** A collaborative text field: operations carry edits (see `./text.ts`), never whole strings. */
+const isTextEdit =
+  (max: number): FieldValidator =>
+  (v) =>
+    checkTextDelta(v, max);
 const isBool: FieldValidator = (v) => (typeof v === 'boolean' ? null : 'must be a boolean');
 
 export const COLLECTIONS: Readonly<Record<string, Readonly<Record<string, FieldValidator>>>> = {
   tasks: {
     title: isString(TITLE_MAX),
-    notes: isString(NOTES_MAX),
+    notes: isTextEdit(NOTES_MAX),
     done: isBool,
     priority: (v) => (PRIORITIES.includes(v as Priority) ? null : `must be one of ${PRIORITIES.join(', ')}`),
     deleted: isBool,
@@ -60,6 +66,16 @@ export const COLLECTIONS: Readonly<Record<string, Readonly<Record<string, FieldV
     name: isDeviceName,
   },
 };
+
+/**
+ * Fields merged as collaborative text (`./text.ts`) instead of last-writer-wins:
+ * concurrent edits to different parts of a task's notes both survive.
+ */
+export const TEXT_FIELDS: Readonly<Record<string, readonly string[]>> = { tasks: ['notes'] };
+
+export function isTextField(collection: string, field: string): boolean {
+  return Object.hasOwn(TEXT_FIELDS, collection) && TEXT_FIELDS[collection]!.includes(field);
+}
 
 /** Documents only one replica may write: a device names only itself. Null when allowed. */
 export function validateAuthor(collection: string, docId: string, replica: string): string | null {
@@ -107,6 +123,10 @@ export function toTask(id: string, values: Readonly<Record<string, JsonValue>>):
   for (const key of Object.keys(TASK_DEFAULTS) as (keyof typeof TASK_DEFAULTS)[]) {
     const value = values[key];
     if (value === undefined) continue;
+    if (isTextField('tasks', key)) {
+      (task as unknown as Record<string, JsonValue>)[key] = textValue(value);
+      continue;
+    }
     if (COLLECTIONS.tasks![key]!(value) === null) (task as unknown as Record<string, JsonValue>)[key] = value;
   }
   return task;

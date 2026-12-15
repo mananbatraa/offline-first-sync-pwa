@@ -1,5 +1,7 @@
 import { compareHlc } from './hlc.ts';
 import { vvCovers, type VersionVector } from './version-vector.ts';
+import { isTextField } from './schema.ts';
+import { applyTextDelta, checkTextDelta, joinText, textValue, toTextState, type TextDelta } from './text.ts';
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -94,8 +96,16 @@ export function applyOp(doc: DocState | undefined, op: Op): ApplyResult {
   const conflicts: Conflict[] = [];
 
   for (const [field, value] of Object.entries(op.fields)) {
-    const incoming: FieldState = { value, hlc: op.hlc, replica: op.replica, seq: op.seq };
     const current = Object.hasOwn(fields, field) ? fields[field] : undefined;
+    if (isTextField(op.collection, field)) {
+      const next = applyTextOp(current, op, value);
+      if (next) {
+        setOwn(fields, field, next);
+        if (textValue(next.value) !== textValue(current?.value)) changed.push(field);
+      }
+      continue;
+    }
+    const incoming: FieldState = { value, hlc: op.hlc, replica: op.replica, seq: op.seq };
     if (!current) {
       setOwn(fields, field, incoming);
       changed.push(field);
@@ -116,6 +126,29 @@ export function applyOp(doc: DocState | undefined, op: Op): ApplyResult {
   }
 
   return { doc: { collection: op.collection, id: op.docId, fields }, changed, conflicts };
+}
+
+/**
+ * A text field merges edits instead of picking a winner, so it never conflicts.
+ * Its metadata names the newest operation that touched it (the largest HLC).
+ * Null when the value is not a valid edit (the server refuses those).
+ */
+function applyTextOp(current: FieldState | undefined, op: Op, value: JsonValue): FieldState | null {
+  if (checkTextDelta(value, Infinity) !== null) return null;
+  const state = toTextState(current?.value, current?.hlc ?? op.hlc);
+  const next = applyTextDelta(state, op.hlc, value as TextDelta) as unknown as JsonValue;
+  if (current && compareHlc(current.hlc, op.hlc) >= 0) return { ...current, value: next };
+  return { value: next, hlc: op.hlc, replica: op.replica, seq: op.seq };
+}
+
+/** State-based join of two text fields (see `joinText`). */
+function joinTextFields(ours: FieldState, theirs: FieldState): FieldState {
+  const value = joinText(
+    toTextState(ours.value, ours.hlc),
+    toTextState(theirs.value, theirs.hlc),
+  ) as unknown as JsonValue;
+  const newest = compareHlc(theirs.hlc, ours.hlc) > 0 ? theirs : ours;
+  return { ...newest, value };
 }
 
 /**
@@ -186,6 +219,12 @@ export function mergeDocState(
       changed.push(field);
       continue;
     }
+    if (isTextField(incoming.collection, field)) {
+      const joined = joinTextFields(ours, theirs);
+      setOwn(fields, field, joined);
+      if (textValue(joined.value) !== textValue(ours.value)) changed.push(field);
+      continue;
+    }
     const order = compareHlc(theirs.hlc, ours.hlc);
     if (order === 0) continue;
     const differ = !jsonEqual(ours.value, theirs.value);
@@ -216,9 +255,11 @@ function sideConflict(
   };
 }
 
-/** Plain values of a document, without the per-field metadata. */
+/** Plain values of a document, without the per-field metadata (text fields as their visible text). */
 export function docValues(doc: DocState): Record<string, JsonValue> {
   const out: Record<string, JsonValue> = {};
-  for (const [k, f] of Object.entries(doc.fields)) setOwn(out, k, f.value);
+  for (const [k, f] of Object.entries(doc.fields)) {
+    setOwn(out, k, isTextField(doc.collection, k) ? textValue(f.value) : f.value);
+  }
   return out;
 }
