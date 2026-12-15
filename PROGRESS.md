@@ -153,9 +153,27 @@ Test status (all passing locally):
 - eslint, prettier, tsc clean; bundle 78.2 / 10.4 KiB gzip (budget 92 / 13). smoke.sh 14/14 against
   the built server.
 
-Next steps:
+Next steps (as of run 5; see run 6 below).
 
-1. Final polish run (Dec 14 10:40 PM): new screenshots (Devices panel, device names in the conflicts
-   panel, update banner) with `scripts/screenshots.mjs`; re-check README numbers; CI green.
-2. Optional: show "held for devices" as a metric; a "forget" button in the Devices panel would need
-   auth, so it stays an admin API.
+## Run 6 (Dec 14, 10:40 PM): final polish
+
+Done:
+
+- Found+fixed: the README's `STATIC_DIR=client/dist npm start` served 404s for the app, because the
+  root `start` script ran the server through `npm --workspace server` (cwd `server/`, so relative paths
+  resolved there). `npm start` now runs `server/dist/main.js` from the repository root (same as the
+  Dockerfile, Playwright and bench); README says paths are relative to the root. New README drift test
+  fails if the start script goes back to a workspace or `cd`.
+- New README screenshots (`scripts/screenshots.mjs`): devices named Laptop and Phone, so the conflicts
+  panel reads "from Phone"; new `docs/devices.png` (Devices panel with the phone 1 change behind).
+- Re-checked README numbers (test counts, smoke checks, bundle sizes).
+
+Test status (all passing locally):
+
+- core 96, server 146, client 70 vitest (312 unit/integration).
+- Playwright 11 e2e, 22/22 with `--repeat-each 2 --workers 4`.
+- eslint, prettier, tsc clean; bundle 78.2 / 10.4 KiB gzip (budget 92 / 13). smoke.sh 14/14.
+
+The slot (Dec 13-14) is finished. Ideas if the project is picked up again: a metric for compaction held
+for devices; per-user auth so the Devices panel could offer "forget"; a CRDT text type for task notes
+(today notes are one LWW field).
