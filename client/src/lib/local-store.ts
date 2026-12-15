@@ -5,7 +5,10 @@ import {
   decodeHlc,
   mergeDocState,
   encodeHlc,
+  isTextField,
   opId,
+  textDelta,
+  toTextState,
   receive,
   tick,
   vvCovers,
@@ -136,15 +139,37 @@ export class LocalStore {
     return meta;
   }
 
-  /** Record a local edit: returns the operation that now waits in the outbox. */
+  /**
+   * Record a local edit: returns the operation that now waits in the outbox, or
+   * null when nothing changed (every field was a text field already at that text).
+   */
   async write(
     collection: string,
     docId: string,
     fields: Readonly<Record<string, JsonValue>>,
     now = Date.now(),
-  ): Promise<Op> {
+  ): Promise<Op | null> {
     const tx = this.db.transaction(['meta', 'docs', 'outbox'], 'readwrite');
     const meta = (await tx.objectStore('meta').get('meta'))!;
+    const docs = tx.objectStore('docs');
+    const key = docKey(collection, docId);
+    const current = await docs.get(key);
+    // Text fields are given as the new full text; the operation carries only the
+    // edit, by character id, computed against the text this device has now.
+    const opFields: Record<string, JsonValue> = {};
+    for (const [name, value] of Object.entries(fields)) {
+      if (!isTextField(collection, name) || typeof value !== 'string') {
+        opFields[name] = value;
+        continue;
+      }
+      const field = current && Object.hasOwn(current.fields, name) ? current.fields[name] : undefined;
+      const delta = textDelta(toTextState(field?.value, field?.hlc ?? ''), value);
+      if (delta) opFields[name] = delta as JsonValue;
+    }
+    if (Object.keys(opFields).length === 0) {
+      await tx.done;
+      return null;
+    }
     const clock = tick(meta.clock, now);
     const seq = meta.seq + 1;
     const op: Op = {
@@ -154,12 +179,10 @@ export class LocalStore {
       hlc: encodeHlc(clock),
       collection,
       docId,
-      fields: { ...fields },
+      fields: opFields,
       deps: meta.vv,
     };
-    const docs = tx.objectStore('docs');
-    const key = docKey(collection, docId);
-    const { doc } = applyOp(await docs.get(key), op);
+    const { doc } = applyOp(current, op);
     await Promise.all([
       docs.put(doc, key),
       tx.objectStore('outbox').put(op),
@@ -222,12 +245,45 @@ export class LocalStore {
       refused++;
     }
     if (rejectedSeqs.size > 0) {
+      const stillPending = res.repairs.some((r) => Object.keys(r.fields).some((n) => isTextField(r.collection, n)))
+        ? await outbox.getAll()
+        : [];
       for (const repair of res.repairs) {
         const key = docKey(repair.collection, repair.id);
         const local = await docs.get(key);
         if (!local) continue;
         const fields: Record<string, FieldState> = { ...local.fields };
+        // A text field holds every write's characters, not just the newest
+        // write's, so it is rebuilt: the server's text plus this device's
+        // operations that are still waiting to be sent.
+        const textNames = new Set(
+          [...Object.keys(local.fields), ...Object.keys(repair.fields)].filter((n) =>
+            isTextField(repair.collection, n),
+          ),
+        );
+        if (textNames.size > 0) {
+          let rebuilt: DocState = {
+            collection: repair.collection,
+            id: repair.id,
+            fields: Object.fromEntries(
+              [...textNames].filter((n) => Object.hasOwn(repair.fields, n)).map((n) => [n, repair.fields[n]!]),
+            ),
+          };
+          for (const op of stillPending) {
+            if (op.collection !== repair.collection || op.docId !== repair.id) continue;
+            const textOnly = Object.fromEntries(Object.entries(op.fields).filter(([n]) => textNames.has(n)));
+            if (Object.keys(textOnly).length > 0) rebuilt = applyOp(rebuilt, { ...op, fields: textOnly }).doc;
+          }
+          for (const name of textNames) {
+            if (Object.hasOwn(rebuilt.fields, name)) fields[name] = rebuilt.fields[name]!;
+            else delete fields[name];
+            const f = rebuilt.fields[name];
+            if (f) meta = { ...meta, clock: receive(meta.clock, decodeHlc(f.hlc), now) };
+          }
+          changed = true;
+        }
         for (const [name, f] of Object.entries(local.fields)) {
+          if (textNames.has(name)) continue;
           if (f.replica !== meta.replica || !rejectedSeqs.has(f.seq)) continue;
           const server = Object.hasOwn(repair.fields, name) ? repair.fields[name] : undefined;
           if (server) fields[name] = server;

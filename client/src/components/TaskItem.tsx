@@ -1,17 +1,20 @@
-import { useEffect, useState } from 'react';
-import { NOTES_MAX, PRIORITIES, TITLE_MAX, type Priority, type Task } from '@ofs/core';
-import type { TaskPatch } from '../lib/tasks.ts';
+import { useEffect, useRef, useState } from 'react';
+import { NOTES_MAX, PRIORITIES, TITLE_MAX, type Priority, type TextState } from '@ofs/core';
+import type { TaskPatch, TaskView } from '../lib/tasks.ts';
 
 /**
  * One task. Text fields keep a local draft while focused, so a remote update
  * arriving mid-edit does not yank the text from under the cursor; the draft is
- * written (only if it changed) on blur or Enter.
+ * written (only if it changed) on blur or Enter. Notes are collaborative text:
+ * the draft is turned into an edit of the notes as they were on focus, so
+ * another device's changes that arrive while typing are merged, not undone.
  */
-export function TaskItem({ task, onUpdate }: { task: Task; onUpdate: (patch: TaskPatch) => Promise<void> }) {
+export function TaskItem({ task, onUpdate }: { task: TaskView; onUpdate: (patch: TaskPatch) => Promise<void> }) {
   const [title, setTitle] = useState(task.title);
   const [editingTitle, setEditingTitle] = useState(false);
   const [notes, setNotes] = useState(task.notes);
   const [editingNotes, setEditingNotes] = useState(false);
+  const notesBase = useRef<{ text: string; state: TextState } | null>(null);
   const [showNotes, setShowNotes] = useState(task.notes !== '');
   // Optimistic values: shown immediately, replaced by the stored value once the
   // write (or a remote change) lands.
@@ -36,7 +39,9 @@ export function TaskItem({ task, onUpdate }: { task: Task; onUpdate: (patch: Tas
 
   async function commitNotes() {
     setEditingNotes(false);
-    if (notes !== task.notes) await onUpdate({ notes });
+    const base = notesBase.current ?? { text: task.notes, state: task.notesState };
+    notesBase.current = null;
+    if (notes !== base.text) await onUpdate({ notes, notesBase: base.state });
   }
 
   return (
@@ -118,7 +123,10 @@ export function TaskItem({ task, onUpdate }: { task: Task; onUpdate: (patch: Tas
           maxLength={NOTES_MAX}
           rows={3}
           disabled={task.deleted}
-          onFocus={() => setEditingNotes(true)}
+          onFocus={() => {
+            notesBase.current = { text: task.notes, state: task.notesState };
+            setEditingNotes(true);
+          }}
           onChange={(e) => setNotes(e.target.value)}
           onBlur={() => void commitNotes()}
           data-testid="task-notes"

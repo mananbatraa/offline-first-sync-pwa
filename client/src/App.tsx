@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Priority, Task } from '@ofs/core';
+import type { Priority } from '@ofs/core';
 import { ConflictsPanel } from './components/ConflictsPanel.tsx';
 import { DevicesPanel } from './components/DevicesPanel.tsx';
 import { NewTask } from './components/NewTask.tsx';
@@ -9,14 +9,14 @@ import { UpdateBanner } from './components/UpdateBanner.tsx';
 import { setDeviceName } from './lib/devices.ts';
 import type { StoredConflict } from './lib/local-store.ts';
 import type { UpdateStore } from './lib/sw-update.ts';
-import { createTask, TASKS, updateTask, type TaskPatch } from './lib/tasks.ts';
+import { createTask, TASKS, updateTask, type TaskPatch, type TaskView } from './lib/tasks.ts';
 import { persistForcedOffline, type Runtime } from './runtime.ts';
 import { useAppData } from './useAppData.ts';
 
 type Filter = 'all' | 'open' | 'done' | 'trash';
 const FILTERS: Filter[] = ['all', 'open', 'done', 'trash'];
 
-function visible(tasks: Task[], filter: Filter): Task[] {
+function visible(tasks: TaskView[], filter: Filter): TaskView[] {
   switch (filter) {
     case 'trash':
       return tasks.filter((t) => t.deleted);

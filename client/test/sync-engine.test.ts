@@ -1,6 +1,6 @@
 import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { docValues } from '@ofs/core';
+import { docValues, toTask } from '@ofs/core';
 import type { LocalStore } from '../src/lib/local-store.ts';
 import { listTasks } from '../src/lib/tasks.ts';
 import { engineFor, openDevice, testServer, type TestServer } from './helpers.ts';
@@ -48,6 +48,52 @@ describe('SyncEngine against the real sync service', () => {
     expect(await values(laptop)).toEqual(expected);
     expect(await values(phone)).toEqual(expected);
     expect(server.store.docs('default', 'tasks').map(docValues)).toEqual([expected.t1]);
+  });
+
+  it('merges offline edits to the same notes: both devices keep both edits, no conflict', async () => {
+    const laptop = await openDevice('laptop');
+    const phone = await openDevice('phone');
+    await laptop.write('tasks', 't1', { title: 'chores', notes: 'Call the plumber. Pay rent.' }, 1000);
+    await engineFor(laptop, server).sync();
+    await engineFor(phone, server).sync();
+
+    await laptop.write('tasks', 't1', { notes: 'Call the plumber at 9. Pay rent.' }, 2000);
+    const phoneOp = await phone.write('tasks', 't1', { notes: 'Call the plumber. Pay rent by Friday.' }, 3000);
+    // Only the edit travels: " by Friday" after the character before it, not the whole text.
+    expect(phoneOp!.fields.notes).toEqual({ ins: [{ a: [expect.any(String), 25], s: ' by Friday' }] });
+    const results = [];
+    for (const dev of [laptop, phone, laptop]) results.push(await engineFor(dev, server).sync());
+    expect(results.flatMap((r) => r.conflicts)).toEqual([]);
+    const expected = { t1: { title: 'chores', notes: 'Call the plumber at 9. Pay rent by Friday.' } };
+    expect(await values(laptop)).toEqual(expected);
+    expect(await values(phone)).toEqual(expected);
+    expect(server.store.docs('default', 'tasks').map(docValues)).toEqual([expected.t1]);
+  });
+
+  it('writing notes that did not change records nothing', async () => {
+    const dev = await openDevice('dev');
+    await dev.write('tasks', 't1', { title: 'a', notes: 'same' });
+    expect(await dev.write('tasks', 't1', { notes: 'same' })).toBeNull();
+    expect(await dev.write('tasks', 't1', { notes: 'same', done: true })).toMatchObject({ fields: { done: true } });
+    expect(await dev.pendingCount()).toBe(2);
+  });
+
+  it('a refused write takes its notes edit back, and a later edit that built on it still converges', async () => {
+    const laptop = await openDevice('laptop');
+    await laptop.write('tasks', 't1', { title: 'chores', notes: 'rent' });
+    await engineFor(laptop, server).sync();
+    // Refused as a whole (title too long), so its " and gas" never reaches the server...
+    await laptop.write('tasks', 't1', { title: 'x'.repeat(500), notes: 'rent and gas' });
+    // ...and this edit, made on top of it, names one of its characters as its position.
+    await laptop.write('tasks', 't1', { notes: 'rent and gas!' });
+    const summary = await engineFor(laptop, server).sync();
+    expect(summary.rejected).toBe(1);
+    const phone = await openDevice('phone');
+    await engineFor(phone, server).sync();
+    const server1 = server.store.docs('default', 'tasks').map(docValues)[0];
+    expect(server1).toEqual({ title: 'chores', notes: '!rent' });
+    expect(await values(laptop)).toEqual({ t1: server1 });
+    expect(await values(phone)).toEqual({ t1: server1 });
   });
 
   it('survives a lost response: the retry is acknowledged without duplicates', async () => {
@@ -115,12 +161,13 @@ describe('SyncEngine against the real sync service', () => {
               kind: fc.constant('write' as const),
               dev: fc.nat(2),
               task: fc.constantFrom('t1', 't2', 't3'),
-              field: fc.constantFrom('title', 'done', 'priority'),
+              field: fc.constantFrom('title', 'done', 'priority', 'notes'),
               n: fc.nat(5),
             }),
             fc.record({ kind: fc.constant('sync' as const), dev: fc.nat(2) }),
+            fc.record({ kind: fc.constant('compact' as const), dev: fc.nat(2) }),
           ),
-          { maxLength: 25 },
+          { maxLength: 30 },
         ),
         async (actions) => {
           const srv = testServer();
@@ -129,7 +176,16 @@ describe('SyncEngine against the real sync service', () => {
             for (const a of actions) {
               const dev = devices[a.dev]!;
               if (a.kind === 'sync') await engineFor(dev, srv).sync();
-              else {
+              else if (a.kind === 'compact') srv.store.compact('default', srv.store.head('default'));
+              else if (a.field === 'notes') {
+                // Collaborative text: insert at a position, sometimes deleting a character.
+                const doc = await dev.doc('tasks', a.task);
+                const text = doc ? toTask(a.task, docValues(doc)).notes : '';
+                const at = a.n % (text.length + 1);
+                await dev.write('tasks', a.task, {
+                  notes: text.slice(0, at) + `${a.dev}${a.n}` + text.slice(at + (a.n % 2)),
+                });
+              } else {
                 const value =
                   a.field === 'title'
                     ? `v${a.n}`

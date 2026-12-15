@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Task } from '@ofs/core';
 import type { SyncStatus } from './lib/controller.ts';
 import type { StoredConflict, StoredRejection } from './lib/local-store.ts';
 import { listDeviceNames, type DeviceNames } from './lib/devices.ts';
-import { listTasks } from './lib/tasks.ts';
+import { listTasks, type TaskView } from './lib/tasks.ts';
 import type { Runtime } from './runtime.ts';
 
 export interface AppData {
-  readonly tasks: Task[];
+  readonly tasks: TaskView[];
   readonly conflicts: StoredConflict[];
   readonly rejections: StoredRejection[];
   /** Friendly names of the devices in this space, by replica id. */
@@ -18,7 +17,7 @@ export interface AppData {
 
 /** Live view of the local database: re-reads whenever any tab or the service worker reports a change. */
 export function useAppData(rt: Runtime): AppData {
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasks, setTasks] = useState<TaskView[]>([]);
   const [conflicts, setConflicts] = useState<StoredConflict[]>([]);
   const [rejections, setRejections] = useState<StoredRejection[]>([]);
   const [devices, setDevices] = useState<DeviceNames>(new Map());

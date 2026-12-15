@@ -42,9 +42,9 @@ describe('LocalStore', () => {
 
   it('a write updates the doc, the outbox and the clock atomically', async () => {
     const s = await openDevice('dev1');
-    const op = await s.write('tasks', 't1', { title: 'milk' }, 1000);
+    const op = (await s.write('tasks', 't1', { title: 'milk' }, 1000))!;
     expect(op).toMatchObject({ id: 'dev1:1', seq: 1, deps: {}, fields: { title: 'milk' } });
-    const op2 = await s.write('tasks', 't1', { done: true }, 900); // clock went backwards
+    const op2 = (await s.write('tasks', 't1', { done: true }, 900))!; // clock went backwards
     expect(op2.deps).toEqual({ dev1: 1 });
     expect(op2.hlc > op.hlc).toBe(true);
     expect(docValues((await s.doc('tasks', 't1'))!)).toEqual({ title: 'milk', done: true });
@@ -59,8 +59,8 @@ describe('LocalStore', () => {
     const ops = await Promise.all(
       Array.from({ length: 20 }, (_, i) => (i % 2 ? tabA : tabB).write('tasks', `t${i}`, { title: String(i) })),
     );
-    expect(ops.map((o) => o.seq).sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
-    expect(new Set(ops.map((o) => o.hlc)).size).toBe(20);
+    expect(ops.map((o) => o!.seq).sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(new Set(ops.map((o) => o!.hlc)).size).toBe(20);
     expect(await tabB.pendingCount()).toBe(20);
     tabA.close();
     tabB.close();
@@ -84,7 +84,7 @@ describe('LocalStore', () => {
     const meta = await s.meta();
     expect(meta).toMatchObject({ cursor: 2, vv: { dev1: 1, dev2: 1 }, lastSyncAt: 2000 });
     // The next local write orders after the remote one even though our clock is behind.
-    const next = await s.write('tasks', 't1', { title: 'later' }, 2000);
+    const next = (await s.write('tasks', 't1', { title: 'later' }, 2000))!;
     expect(next.hlc > remoteOp('dev2', 1, 5000, {}).hlc).toBe(true);
     expect(next.deps).toEqual({ dev1: 1, dev2: 1 });
   });

@@ -19,6 +19,22 @@ describe('tasks', () => {
     expect(ops.at(-1)!.fields).toEqual({ done: true }); // only the changed field is written
   });
 
+  it('a notes draft is applied to the notes as they were on focus, keeping edits that arrived meanwhile', async () => {
+    const s = await openDevice('dev');
+    const id = await createTask(s, 'chores');
+    await updateTask(s, id, { notes: 'plumber, rent' });
+    const onFocus = (await listTasks(s))[0]!;
+    // While the user types, another device's edit lands at the end.
+    await updateTask(s, id, { notes: 'plumber, rent, bread' });
+    // The draft started from "plumber, rent" and added a time.
+    await updateTask(s, id, { notes: 'plumber at 9, rent', notesBase: onFocus.notesState });
+    expect((await listTasks(s))[0]!.notes).toBe('plumber at 9, rent, bread');
+    // A draft equal to its base writes nothing.
+    const before = await s.pendingCount();
+    await updateTask(s, id, { notes: 'plumber, rent', notesBase: onFocus.notesState });
+    expect(await s.pendingCount()).toBe(before);
+  });
+
   it('refuses empty titles', async () => {
     const s = await openDevice('dev');
     await expect(createTask(s, '   ')).rejects.toThrow(/needs a title/);

@@ -74,6 +74,74 @@ test('concurrent offline edits merge per field and the overwritten value is reco
   await expect(laptop.getByTestId('conflict')).toHaveCount(0);
 });
 
+/** Open a task's notes, replace them with `text`, and save (blur). */
+async function writeNotes(page: Page, title: string, text: string): Promise<void> {
+  const notes = await openNotes(page, title);
+  await notes.fill(text);
+  await notes.blur();
+}
+
+async function openNotes(page: Page, title: string) {
+  const notes = task(page, title).getByTestId('task-notes');
+  if ((await notes.count()) === 0) await task(page, title).getByTestId('task-notes-toggle').click();
+  return notes;
+}
+
+test('offline edits to the same notes merge as text: both devices keep both edits', async ({
+  browser,
+  space,
+  request,
+}) => {
+  const laptop = await device(browser, space);
+  const phone = await device(browser, space);
+  await addTask(laptop, 'Chores');
+  await writeNotes(laptop, 'Chores', 'Call the plumber. Pay rent.');
+  await expectSynced(laptop);
+  await expect(await openNotes(phone, 'Chores')).toHaveValue('Call the plumber. Pay rent.');
+
+  await laptop.context().setOffline(true);
+  await phone.context().setOffline(true);
+  await writeNotes(laptop, 'Chores', 'Call the plumber at 9. Pay rent.');
+  await writeNotes(phone, 'Chores', 'Call the plumber. Pay rent by Friday.');
+  await laptop.context().setOffline(false);
+  await expectSynced(laptop);
+  await phone.context().setOffline(false);
+  await expectSynced(phone);
+
+  const merged = 'Call the plumber at 9. Pay rent by Friday.';
+  for (const page of [laptop, phone]) await expect(await openNotes(page, 'Chores')).toHaveValue(merged);
+  expect(await serverDocs(request, space)).toEqual([expect.objectContaining({ notes: merged })]);
+  // Merged, not overwritten: nothing to restore.
+  for (const page of [laptop, phone]) await expect(page.getByTestId('conflict')).toHaveCount(0);
+});
+
+test('notes being typed keep another device’s edit that arrives meanwhile', async ({ browser, space }) => {
+  const laptop = await device(browser, space);
+  const phone = await device(browser, space);
+  await addTask(laptop, 'Trip');
+  await writeNotes(laptop, 'Trip', 'Pack charger.');
+  await expectSynced(laptop);
+  await expect(await openNotes(phone, 'Trip')).toHaveValue('Pack charger.');
+
+  // The laptop starts typing (the textarea keeps its draft while focused)...
+  const draft = await openNotes(laptop, 'Trip');
+  await draft.focus();
+  await draft.press('Home');
+  await draft.pressSequentially('Passport. ');
+  // ...the phone's edit reaches the laptop's database live...
+  await writeNotes(phone, 'Trip', 'Pack charger. Water plants.');
+  await task(phone, 'Trip').getByTestId('task-done').check();
+  await expectSynced(phone);
+  // The laptop applies the log in order, so once the later tick shows, the notes edit is in.
+  await expect(task(laptop, 'Trip').getByTestId('task-done')).toBeChecked();
+  await expect(draft).toHaveValue('Passport. Pack charger.');
+  // ...and saving the draft applies only what was typed.
+  await draft.blur();
+  const merged = 'Passport. Pack charger. Water plants.';
+  await expect(draft).toHaveValue(merged);
+  await expect(await openNotes(phone, 'Trip')).toHaveValue(merged);
+});
+
 test('tabs of one device share data instantly, even offline', async ({ context, space }) => {
   const tab1 = await context.newPage();
   const tab2 = await context.newPage();
