@@ -17,7 +17,7 @@
     "dev": "npm run dev --workspace server & npm run dev --workspace client",
     "build": "npm run build --workspace server && npm run build --workspace client",
     "check:bundle": "node scripts/check-bundle.mjs",
-    "start": "npm run start --workspace server",
+    "start": "node --disable-warning=ExperimentalWarning server/dist/main.js",
     "test": "npm run test --workspaces",
     "test:e2e": "playwright test",
     "lint": "eslint .",

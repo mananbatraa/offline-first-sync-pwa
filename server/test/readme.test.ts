@@ -64,3 +64,18 @@ describe('README HTTP API table', () => {
     expect(api).toMatch(new RegExp(`\`(GET|POST|DELETE) ${route.replace(/[/.]/g, '\\$&')}[?\`]`));
   });
 });
+
+describe('README run command', () => {
+  const rootPackage = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    scripts: Record<string, string>;
+  };
+
+  it('npm start runs the server from the repository root, where the documented paths resolve', () => {
+    // `STATIC_DIR=client/dist npm start` is relative to the root; a workspace
+    // script would run in server/ and serve 404s for the app.
+    expect(readme).toContain('STATIC_DIR=client/dist npm start');
+    const start = rootPackage.scripts.start!;
+    expect(start).not.toMatch(/--workspace|\bcd\b/);
+    expect(start).toContain('server/dist/main.js');
+  });
+});
