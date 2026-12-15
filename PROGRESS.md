@@ -177,3 +177,37 @@ Test status (all passing locally):
 The slot (Dec 13-14) is finished. Ideas if the project is picked up again: a metric for compaction held
 for devices; per-user auth so the Devices panel could offer "forget"; a CRDT text type for task notes
 (today notes are one LWW field).
+
+## Improvement run (Dec 15, 3:20 AM): collaborative notes (text CRDT)
+
+Done:
+
+- `packages/core/src/text.ts`: an RGA sequence CRDT written from scratch. Character ids `(op HLC,
+offset)`, insert-after-parent with newest-first siblings (linear scan, since an id is always larger
+  than its parent's), tombstones without text, run-length JSON state (`{h, o, t | n, p}`), op deltas
+  `{ins: [{a, s}], del: [[hlc, offset, count]]}`, `textDelta` (prefix/suffix diff by character id, never
+  splits a surrogate pair), `joinText` (state join for snapshots), `checkTextDelta` (schema), legacy
+  plain-string values convert deterministically (one run inserted at the start by that write).
+- `TEXT_FIELDS` in `schema.ts` (tasks.notes). `applyOp` applies text edits (no conflicts, field metadata
+  = newest op), `mergeDocState` joins text fields, `docValues`/`toTask` show the visible text, so
+  `/api/docs`, the UI and tests keep seeing strings.
+- Client: `LocalStore.write` turns a string for a text field into an edit against the current state
+  (returns null when nothing changed); `updateTask(..., { notes, notesBase })` diffs a draft against the
+  notes as they were on focus, so a remote edit that lands mid-typing is kept (TaskItem records the
+  base on focus). Repairs after a refusal rebuild text fields as server state + pending outbox edits.
+- Tests: core text suite (16: reachability incl. surrogates, idempotence, concurrent edits both orders,
+  no interleaving, orphan parent, legacy conversion, 3-replica random causal delivery converges and
+  equals the join, join laws, document-level merge and snapshot merge, schema); client: offline notes
+  merge through the real service, unchanged notes write nothing, refused text edit + dependent edit
+  converge, notes draft keeps remote edit, random 3-device property now includes notes + compactions;
+  2 Playwright specs; smoke.sh 16 checks (notes merge, whole-string notes refused).
+- README: "Notes merge as text" bullet, "Collaborative notes: a sequence CRDT" section + Mermaid,
+  tombstone/size limits (4,000-char note after hundreds of random edits: ~1,000 runs / 58 KB, ~3 ms per
+  edit, ~25 ms join), test table.
+
+Test status: core 112, server 146, client 74 vitest (332); Playwright 13 (39/39 with
+`--repeat-each 3 --workers 4`); eslint, prettier, tsc clean; bundle 80.2 / 12.3 KiB gzip (budget 92 / 13);
+smoke.sh 16/16.
+
+Next ideas: garbage-collect text tombstones once compaction proves every active device has seen the
+delete; show who typed what (character ids already carry the replica).

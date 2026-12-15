@@ -6,8 +6,10 @@ A task-list **Progressive Web App that works fully offline** and syncs across ta
 through a small **Node/TypeScript sync server with an append-only operation log**. Concurrent edits
 are merged **per field with last-writer-wins on hybrid logical clocks**, and **version vectors** tell
 real conflicts apart from ordinary edits so the UI can show what was overwritten and bring it back.
+Task notes are **collaborative text** (a sequence CRDT): two devices that edit the same notes offline
+both keep their edits.
 
-Everything on the sync path is written from scratch: the clock, the merge, the outbox, the protocol,
+Everything on the sync path is written from scratch: the clock, the merge, the text CRDT, the outbox, the protocol,
 the server log and the scheduler. Libraries are used only for the plumbing around it (React, `idb`,
 Workbox precaching, `ws`, and `zod` on the server only).
 
@@ -31,6 +33,11 @@ Workbox precaching, `ws`, and `zod` on the server only).
   re-read; the Web Locks API makes sure only one context syncs a space at a time.
 - **Conflicts you can see.** Two devices edit the same task offline: different fields both survive,
   the same field keeps the later edit, and the overwritten value is listed with a one-click restore.
+- **Notes merge as text.** Notes are not a last-writer-wins value: one device adds "at 9" to "Call the
+  plumber", another adds "by Friday" to "Pay rent", and after syncing both read "Call the plumber at 9.
+  Pay rent by Friday." with nothing to restore. Operations carry only the edit (" by Friday" after a
+  character id), and a draft being typed is applied to the notes as they were when typing began, so
+  another device's edit that arrives meanwhile is kept, not undone ([details](#collaborative-notes-a-sequence-crdt)).
 - **Log compaction.** The server folds old operations into a snapshot; new or long-offline devices
   bootstrap from it in resumable pages instead of replaying history (20x fewer bytes at 100k ops).
 - **Updates on your terms.** A new deploy installs its service worker in the background, and open tabs
@@ -47,7 +54,7 @@ Workbox precaching, `ws`, and `zod` on the server only).
 
   <img src="docs/devices.png" alt="The Devices panel: this device online and up to date, the phone last synced just now with 1 change to download" width="560">
 
-- **Small client.** 78 KiB gzipped JavaScript and a 10 KiB service worker. Wire validation (`zod`)
+- **Small client.** 80 KiB gzipped JavaScript and a 12 KiB service worker. Wire validation (`zod`)
   lives in `@ofs/core/validation`, which only the server imports; CI fails if the bundle grows past its
   budget or `zod` leaks back in ([`scripts/check-bundle.mjs`](scripts/check-bundle.mjs)).
 - **Spaces.** `?space=team-1` gives an independent dataset (own log, own pokes, own IndexedDB
@@ -148,12 +155,53 @@ otherwise the two were concurrent. Concurrent writes with different values are r
 whole-document LWW would silently drop one of those edits. Per-field registers keep both, and only a
 true same-field race needs a winner.
 
-**Why not a full CRDT library.** Tasks are records of scalar fields, so a map of LWW registers is the
-CRDT that fits; text-level merging of a title (sequence CRDT) would be overkill. The merge is ~60
-lines in [`packages/core/src/ops.ts`](packages/core/src/ops.ts) and fully property-tested.
+**Why not a full CRDT library.** Tasks are records of mostly scalar fields, so a map of LWW registers
+is the CRDT that fits them, and a one-line title is short enough that "keep the later one, offer the
+other back" is the right answer. Notes are the exception (below). The register merge is ~60 lines in
+[`packages/core/src/ops.ts`](packages/core/src/ops.ts), the text CRDT ~300 in
+[`packages/core/src/text.ts`](packages/core/src/text.ts), both property-tested.
 
 **Deletes** are a `deleted` field (a tombstone), so deleting and restoring sync like any other edit,
 and an edit racing a delete is not lost (it is visible in the Trash and comes back on restore).
+
+### Collaborative notes: a sequence CRDT
+
+With a last-writer-wins register, two people editing the same notes offline always lose one edit
+(the app would list it as a conflict to restore by hand). Notes are therefore an
+[RGA](https://doi.org/10.1016/j.jpdc.2010.12.006) sequence, written from scratch in
+[`text.ts`](packages/core/src/text.ts) and plugged into the same operations, log, snapshots and
+IndexedDB as every other field (`TEXT_FIELDS` in `schema.ts` marks which fields are text).
+
+- **Character ids.** Every character an operation inserts gets the id `(op HLC, offset)`. It is
+  inserted _after_ another character (by id) or at the start. Deleting only marks a character as a
+  tombstone, so a concurrent insert next to it still finds its place.
+- **Order.** Characters inserted after the same character are ordered newest first. An operation's
+  HLC is larger than everything its author had seen, so a character's id is always larger than the
+  one it follows, and inserting is a scan: go to the parent, skip every following character with a
+  larger id (newer siblings and everything inside them), insert. The result is the same on every
+  replica in any delivery order, and two runs typed at the same spot are never interleaved.
+- **Edits, not values.** The client keeps a textarea draft and, on save, diffs it against the notes
+  _as they were on focus_ (`textDelta`): one delete by character ids and one insert after the last
+  unchanged character. Characters another device added meanwhile are not in that base, so the edit
+  neither deletes nor moves them. The operation is `{"ins":[{"a":[hlc,25],"s":" by Friday"}]}`, not the
+  whole text; the server validates its shape and size like any field.
+- **Snapshots.** A text field's state is plain JSON (runs of characters with their first id and parent;
+  deleted runs keep only their length), so the merged document, the snapshot and IndexedDB store it
+  as is. Merging a snapshot joins states (`joinText`: union of characters, deleted if either side
+  deleted it), which is commutative, associative, idempotent and equal to replaying the operations.
+- **Old data and refused edits.** A notes value written as a plain string before this change becomes
+  one run inserted at the start by that write, the same on every replica. If the server refuses an
+  operation, its characters never exist there; a later edit positioned after one of them goes to the
+  start, identically everywhere, and the client rebuilds the field as the server's text plus its
+  still-pending edits.
+
+```mermaid
+flowchart LR
+  B["base on both devices:<br/>Call the plumber. Pay rent."] --> L["laptop (offline):<br/>insert ' at 9' after 'r' of plumber"]
+  B --> P["phone (offline):<br/>insert ' by Friday' after 't' of rent"]
+  L --> M["after sync, everywhere:<br/>Call the plumber at 9. Pay rent by Friday."]
+  P --> M
+```
 
 ### Guarantees the server provides
 
@@ -167,7 +215,8 @@ and an edit racing a delete is not lost (it is visible in the Trash and comes ba
   server is refused, so one device with a broken clock cannot win every future conflict.
 - **Refusals do not wedge a device.** A refused op (invalid field, skew) still uses up its sequence
   number. The response lists it with the server's state of the affected document (`repairs`), and the
-  client drops it from the outbox, reverts the fields it had written and shows it under "Changes the
+  client drops it from the outbox, reverts the fields it had written (a text field becomes the
+  server's text plus the device's edits still waiting to be sent) and shows it under "Changes the
   server refused".
 - **Atomicity.** Append, per-replica sequence and merged document update happen in one `BEGIN
 IMMEDIATE` SQLite transaction (`synchronous=FULL`, WAL).
@@ -216,7 +265,8 @@ sequenceDiagram
 
 Why this stays correct:
 
-- **Merging a snapshot equals replaying its operations.** Per-field LWW is a join (max by HLC), so
+- **Merging a snapshot equals replaying its operations.** Per-field LWW is a join (max by HLC), and so
+  is the text CRDT (`joinText`), so
   folding a log prefix into documents and merging those into a device gives the same state as applying
   every operation (`mergeDocState`; a fast-check property checks prefix-snapshot + suffix ops ≡ all
   ops, and the 3-replica simulation converges with random compactions interleaved).
@@ -305,15 +355,15 @@ npx playwright test      # end-to-end against the production build (run npm run 
 npm run lint && npm run typecheck && npm run format:check
 ```
 
-| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------ | ----: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (vitest) |    96 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries.                                                                                                                                                                                                                                                                                                                 |
-| `server` (vitest)        |   146 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer, including the device watermark (recently seen devices hold the fold at their cursor, old ones do not, minOps still applies); HTTP errors (400/401/405/413/415), admin endpoints (compact, forget a device), static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route, the run command). |
-| `client` (vitest)        |    70 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update).                                                     |
-| Playwright (Chromium)    |    11 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs.                              |
+| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------ | ----: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core` (vitest) |   112 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries; text CRDT: any edit sequence reaches its target (UTF-16 surrogate pairs intact), 3 replicas editing text at random positions converge under random causal delivery and equal the join of their states, `joinText` join laws, concurrent runs at one spot are not interleaved, the schema refuses whole strings and malformed edits.                                                                                                                                                          |
+| `server` (vitest)        |   146 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer, including the device watermark (recently seen devices hold the fold at their cursor, old ones do not, minOps still applies); HTTP errors (400/401/405/413/415), admin endpoints (compact, forget a device), static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route, the run command).                                                                                                                                                                              |
+| `client` (vitest)        |    74 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge (titles, flags and notes text, with random compactions), offline notes edits merge with no conflict, a refused text edit and a later edit built on it still converge, a notes draft keeps a remote edit that landed while typing, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update). |
+| Playwright (Chromium)    |    13 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; two devices edit the same notes offline and both edits survive; a device typing notes keeps the other device's edit that arrives mid-typing; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs.                                                              |
 
 CI (GitHub Actions) runs lint, format, type-check, unit tests, build and the bundle budget, then the Playwright suite,
-then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (14 checks,
+then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (16 checks,
 including compaction and a snapshot bootstrap, then a restart to check the log and the snapshot survive
 on the volume).
 
@@ -364,6 +414,12 @@ number of edits per document, which is exactly what a long-lived task list accum
   so a device that lost its last response can still find its real position folded; it then takes the
   snapshot path, which is slower but just as correct. Counting a device's pending ops is one indexed range
   count per device (the list is capped at 200 devices).
+- **Text tombstones are never collected.** Deleted characters stay in a notes field (as a length, not
+  text) so concurrent inserts can still find their place; collecting them safely needs to know every
+  device has seen the delete, which compaction could provide later. Cost on this machine: a 4,000
+  character note edited a few hundred times at random spots (the worst case for fragmentation) is ~1,000 runs /
+  58 KB of JSON; one edit takes ~3 ms and joining two such states ~25 ms. Typical notes are a few
+  runs. Titles stay last-writer-wins on purpose.
 - **Security.** Spaces are not authenticated: anyone who knows a space id can read and write it. A real
   deployment would put the sync endpoint behind auth and map users to spaces. The server does validate
   every op against the task schema, bounds sizes, and sends a strict CSP.
@@ -371,7 +427,7 @@ number of edits per document, which is exactly what a long-lived task list accum
 ## Project layout
 
 ```
-packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · schema.ts · protocol.ts · validation.ts (zod, server only)
+packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · text.ts (text CRDT) · schema.ts · protocol.ts · validation.ts (zod, server only)
 server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · presence.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
 client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/sw-update.ts · lib/devices.ts · lib/presence.ts · sw.ts · App.tsx · components/
 e2e/                Playwright specs
