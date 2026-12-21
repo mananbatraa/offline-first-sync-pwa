@@ -1,4 +1,4 @@
-import { compareHlc, isValidHlc } from './hlc.ts';
+import { compareHlc, decodeHlc, isValidHlc } from './hlc.ts';
 import type { JsonValue } from './ops.ts';
 
 /**
@@ -91,6 +91,35 @@ export function textValue(value: JsonValue | undefined): string {
   let out = '';
   for (const span of value.spans) if (span.t !== undefined) out += span.t;
   return out;
+}
+
+/** A stretch of visible text typed by one device (its replica id; '' if unknown). */
+export interface AuthorRun {
+  readonly text: string;
+  readonly author: string;
+}
+
+/**
+ * Who typed what: the visible text split into runs by the device that inserted
+ * each character. Character ids carry the HLC of the inserting operation, and
+ * an HLC's node id is the replica id, so this needs no extra metadata. Deleted
+ * characters are skipped, so neighbouring runs by the same device merge.
+ */
+export function textAuthors(state: TextState): AuthorRun[] {
+  const runs: { text: string; author: string }[] = [];
+  const nodes = new Map<string, string>();
+  for (const span of state.spans) {
+    if (span.t === undefined || span.t === '') continue;
+    let author = nodes.get(span.h);
+    if (author === undefined) {
+      author = isValidHlc(span.h) ? decodeHlc(span.h).node : '';
+      nodes.set(span.h, author);
+    }
+    const last = runs.at(-1);
+    if (last && last.author === author) last.text += span.t;
+    else runs.push({ text: span.t, author });
+  }
+  return runs;
 }
 
 /**
