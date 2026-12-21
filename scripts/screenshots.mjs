@@ -68,11 +68,10 @@ await b.locator('[data-title="Call the plumber"]').waitFor();
 await b.waitForTimeout(500);
 await notes(b, 'Call the plumber', 'Leaking tap in the kitchen and bathroom. Ask for a quote first.');
 const item = a.locator('[data-title="Call the plumber"]');
-const hasNotes = (text) =>
-  a.waitForFunction(
-    (t) => document.querySelector('[data-title="Call the plumber"] [data-testid=task-notes]')?.value === t,
-    text,
-  );
+const hasNotes = async (text) => {
+  const box = item.getByTestId('task-notes');
+  for (let i = 0; i < 100 && (await box.inputValue()) !== text; i++) await a.waitForTimeout(50);
+};
 await hasNotes('Leaking tap in the kitchen and bathroom. Ask for a quote first.');
 await notes(
   a,
