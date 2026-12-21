@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { NOTES_MAX, PRIORITIES, TITLE_MAX, type Priority, type TextState } from '@ofs/core';
+import type { DeviceNames } from '../lib/devices.ts';
 import type { TaskPatch, TaskView } from '../lib/tasks.ts';
+import { NotesAuthors } from './NotesAuthors.tsx';
 
 /**
  * One task. Text fields keep a local draft while focused, so a remote update
@@ -9,13 +11,25 @@ import type { TaskPatch, TaskView } from '../lib/tasks.ts';
  * the draft is turned into an edit of the notes as they were on focus, so
  * another device's changes that arrive while typing are merged, not undone.
  */
-export function TaskItem({ task, onUpdate }: { task: TaskView; onUpdate: (patch: TaskPatch) => Promise<void> }) {
+export function TaskItem({
+  task,
+  onUpdate,
+  replica = '',
+  names = new Map(),
+}: {
+  task: TaskView;
+  onUpdate: (patch: TaskPatch) => Promise<void>;
+  /** This device's replica id and the device names, to say who typed which part of the notes. */
+  replica?: string;
+  names?: DeviceNames;
+}) {
   const [title, setTitle] = useState(task.title);
   const [editingTitle, setEditingTitle] = useState(false);
   const [notes, setNotes] = useState(task.notes);
   const [editingNotes, setEditingNotes] = useState(false);
   const notesBase = useRef<{ text: string; state: TextState } | null>(null);
   const [showNotes, setShowNotes] = useState(task.notes !== '');
+  const [showAuthors, setShowAuthors] = useState(false);
   // Optimistic values: shown immediately, replaced by the stored value once the
   // write (or a remote change) lands.
   const [done, setDone] = useState(task.done);
@@ -116,7 +130,21 @@ export function TaskItem({ task, onUpdate }: { task: TaskView; onUpdate: (patch:
           </button>
         )}
       </div>
-      {showNotes && (
+      {showNotes && task.notes !== '' && !editingNotes && (
+        <button
+          type="button"
+          className="ghost authors-toggle"
+          aria-pressed={showAuthors}
+          onClick={() => setShowAuthors((s) => !s)}
+          data-testid="task-authors-toggle"
+        >
+          {showAuthors ? 'Edit notes' : 'Who wrote what'}
+        </button>
+      )}
+      {showNotes && showAuthors && task.notes !== '' && (
+        <NotesAuthors state={task.notesState} replica={replica} names={names} />
+      )}
+      {showNotes && !(showAuthors && task.notes !== '') && (
         <textarea
           aria-label="Notes"
           value={notes}
