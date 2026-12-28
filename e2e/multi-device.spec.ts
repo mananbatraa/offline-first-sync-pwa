@@ -113,6 +113,16 @@ test('offline edits to the same notes merge as text: both devices keep both edit
   expect(await serverDocs(request, space)).toEqual([expect.objectContaining({ notes: merged })]);
   // Merged, not overwritten: nothing to restore.
   for (const page of [laptop, phone]) await expect(page.getByTestId('conflict')).toHaveCount(0);
+
+  // Who wrote what: the phone sees its own addition and the laptop's text.
+  await task(phone, 'Chores').getByTestId('task-authors-toggle').click();
+  const authors = task(phone, 'Chores').getByTestId('notes-authors');
+  await expect(authors.locator('[title="Typed on this device"]')).toHaveText(' by Friday');
+  await expect(authors.locator('.author')).toHaveText(['Call the plumber at 9. Pay rent', ' by Friday', '.']);
+  await expect(authors.getByTestId('author-legend-item')).toHaveText([
+    /^device \S+ · 32 characters$/,
+    'this device · 10 characters',
+  ]);
 });
 
 test('notes being typed keep another device’s edit that arrives meanwhile', async ({ browser, space }) => {

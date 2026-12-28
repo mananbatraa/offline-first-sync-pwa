@@ -103,6 +103,8 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
             <TaskItem
               key={t.id}
               task={t}
+              replica={rt.replica}
+              names={devices}
               onUpdate={(patch: TaskPatch) => run(() => updateTask(rt.store, t.id, patch))}
             />
           ))}

@@ -320,3 +320,57 @@ button.link {
 .devices .device-detail {
   color: var(--muted);
 }
+.authors-toggle {
+  margin-top: 4px;
+  font-size: 0.85em;
+}
+.notes-authors {
+  margin: 6px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px;
+}
+.authored-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.author {
+  border-radius: 2px;
+}
+.author-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 0.85em;
+}
+.swatch {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: 5px;
+  border-radius: 2px;
+  vertical-align: -0.05em;
+}
+.author-0 {
+  background: #dbe7ff;
+}
+.author-1 {
+  background: #ffe1c2;
+}
+.author-2 {
+  background: #d3f2dc;
+}
+.author-3 {
+  background: #f6d5f0;
+}
+.author-4 {
+  background: #fff3b0;
+}
+.author-5 {
+  background: #d9f1f6;
+}

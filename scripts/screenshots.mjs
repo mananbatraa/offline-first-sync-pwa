@@ -54,4 +54,31 @@ await a.locator('[data-testid=device-row]').nth(1).waitFor();
 await a.locator('[data-testid=device-row][data-pending="1"]').waitFor();
 await a.waitForTimeout(300);
 await a.screenshot({ path: 'docs/devices.png' });
+// Who wrote what: both devices add to one task's notes, then the laptop shows authors.
+await b.context().setOffline(false);
+const notes = async (p, title, text) => {
+  const t = p.locator(`[data-title="${title}"]`);
+  if ((await t.getByTestId('task-notes').count()) === 0) await t.getByTestId('task-notes-toggle').click();
+  await t.getByTestId('task-notes').fill(text);
+  await t.getByTestId('task-notes').blur();
+};
+await a.locator('[data-testid=devices] summary').click();
+await notes(a, 'Call the plumber', 'Leaking tap in the kitchen. Ask for a quote first.');
+await b.locator('[data-title="Call the plumber"]').waitFor();
+await b.waitForTimeout(500);
+await notes(b, 'Call the plumber', 'Leaking tap in the kitchen and bathroom. Ask for a quote first.');
+const item = a.locator('[data-title="Call the plumber"]');
+const hasNotes = async (text) => {
+  const box = item.getByTestId('task-notes');
+  for (let i = 0; i < 100 && (await box.inputValue()) !== text; i++) await a.waitForTimeout(50);
+};
+await hasNotes('Leaking tap in the kitchen and bathroom. Ask for a quote first.');
+await notes(
+  a,
+  'Call the plumber',
+  'Leaking tap in the kitchen and bathroom. Ask for a quote first. Number is on the fridge.',
+);
+await item.getByTestId('task-authors-toggle').click();
+await a.waitForTimeout(200);
+await item.screenshot({ path: 'docs/authors.png' });
 await browser.close();

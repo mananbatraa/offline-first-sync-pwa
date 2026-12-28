@@ -8,6 +8,7 @@ import {
   checkTextDelta,
   EMPTY_TEXT,
   joinText,
+  textAuthors,
   textDelta,
   textValue,
   toTextState,
@@ -330,3 +331,80 @@ describe('text fields in documents', () => {
     for (const v of bad) expect(checkTextDelta(v, 4000)).not.toBeNull();
   });
 });
+
+describe('textAuthors', () => {
+  it('splits the visible text by the device that typed it', () => {
+    const base = edit(EMPTY_TEXT, 'plumber, rent', hlc(1, 'laptop'));
+    const laptop = applyTextDelta(base, hlc(3, 'laptop'), textDelta(base, 'plumber at 9, rent')!);
+    const both = applyTextDelta(laptop, hlc(2, 'phone'), textDelta(base, 'plumber, rent, bread')!);
+    expect(visible(both)).toBe('plumber at 9, rent, bread');
+    expect(textAuthors(both)).toEqual([
+      { text: 'plumber at 9, rent', author: 'laptop' },
+      { text: ', bread', author: 'phone' },
+    ]);
+  });
+
+  it('skips deleted text and merges what is left by the same device', () => {
+    let s = edit(EMPTY_TEXT, 'call mum', hlc(1, 'a'));
+    s = edit(s, 'call dad and mum', hlc(2, 'b'));
+    expect(textAuthors(s).map((r) => r.author)).toEqual(['a', 'b', 'a']);
+    s = edit(s, 'call mum', hlc(3, 'c'));
+    expect(textAuthors(s)).toEqual([{ text: 'call mum', author: 'a' }]);
+    expect(textAuthors(edit(s, '', hlc(4, 'c')))).toEqual([]);
+  });
+
+  it('credits a plain string from before text fields to its writer, and an unreadable id to nobody', () => {
+    expect(textAuthors(toTextState('old notes', hlc(5, 'tablet')))).toEqual([{ text: 'old notes', author: 'tablet' }]);
+    expect(textAuthors({ $text: 1, spans: [{ h: 'garbage', o: 0, t: 'x', p: null }] })).toEqual([
+      { text: 'x', author: '' },
+    ]);
+  });
+
+  it('always adds up to the visible text', () => {
+    fc.assert(
+      fc.property(fc.array(step, { maxLength: 40 }), (steps) => {
+        let s = EMPTY_TEXT;
+        for (const o of randomLog(steps)) s = applyTextDelta(s, o.hlc, o.delta);
+        const runs = textAuthors(s);
+        expect(runs.map((r) => r.text).join('')).toBe(visible(s));
+        for (let i = 1; i < runs.length; i++) expect(runs[i]!.author).not.toBe(runs[i - 1]!.author);
+      }),
+      { numRuns: 200 },
+    );
+  });
+});
+
+/** Run random steps (edits and causal deliveries between three replicas) and return the log. */
+function randomLog(steps: readonly (typeof step extends fc.Arbitrary<infer T> ? T : never)[]): TextOp[] {
+  const replicas: Replica[] = ['a', 'b', 'c'].map((name) => ({
+    name,
+    clock: zeroHlc(name),
+    vv: {},
+    seq: 0,
+    state: EMPTY_TEXT,
+  }));
+  const log: TextOp[] = [];
+  for (const s of steps) {
+    const r = replicas[s.replica]!;
+    if (s.kind === 'edit') {
+      const text = visible(r.state);
+      const at = Math.floor(s.at * text.length);
+      const delta = textDelta(r.state, text.slice(0, at) + s.insert + text.slice(at + s.remove));
+      if (!delta) continue;
+      r.clock = tick(r.clock, s.clock);
+      r.seq++;
+      const o: TextOp = { replica: r.name, seq: r.seq, hlc: encodeHlc(r.clock), delta, deps: r.vv };
+      r.state = applyTextDelta(r.state, o.hlc, delta);
+      r.vv = vvSet(r.vv, r.name, r.seq);
+      log.push(o);
+    } else {
+      const ready = deliverable(r, log);
+      if (ready.length > 0) receiveOp(r, ready[s.pick % ready.length]!, s.clock);
+    }
+  }
+  return log;
+}
+
+function visible(s: TextState): string {
+  return textValue(s as unknown as JsonValue);
+}

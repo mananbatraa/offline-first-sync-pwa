@@ -211,3 +211,28 @@ smoke.sh 16/16.
 
 Next ideas: garbage-collect text tombstones once compaction proves every active device has seen the
 delete; show who typed what (character ids already carry the replica).
+
+## Improvement run (Dec 21, 3:20 AM): who wrote what in notes
+
+Done:
+
+- Core: `textAuthors(state)` splits the visible notes into runs by the device that inserted each
+  character (the node id of the character's HLC is the replica id), skipping tombstones and merging
+  neighbouring runs by the same device; legacy plain-string notes are credited to their writer.
+- Client: `NotesAuthors` (tinted spans with a "Typed on Phone" tooltip, legend with each device's
+  character count, six tints by first appearance) and a "Who wrote what" / "Edit notes" toggle in
+  `TaskItem` (shown only for non-empty notes that are not being edited). App passes the replica id and
+  device names. New `docs/authors.png` from `scripts/screenshots.mjs` (other screenshots unchanged).
+- Tests: core 4 (concurrent edits credited, deletes skipped and runs merged, legacy + unreadable id,
+  property: runs add up to the visible text with no two neighbours by the same device), client 4
+  (component + TaskItem toggle), Playwright notes-merge spec now checks the authors view on the phone.
+- Tried first and set aside: garbage-collecting text tombstones in snapshots. Removing whole dead
+  subtrees is order-safe (a property test showed it), but it saves only ~3-13% because mid-run
+  deletes stay as parents, and a device that missed a delete would keep the character visible after
+  joining a snapshot without its tombstone. README design notes now say what collection needs.
+
+Test status: core 116, server 146, client 78 vitest (340); Playwright 13 (26/26 with `--repeat-each 2
+--workers 4`); eslint, prettier, tsc clean; bundle 80.7 / 12.3 KiB gzip (budget 92 / 13).
+
+Next ideas: multi-hunk `textDelta` (two changes far apart in one save re-insert the text between them);
+tombstone collection with snapshot merges that replace text fields instead of joining them.
