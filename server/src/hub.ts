@@ -1,13 +1,24 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { DEFAULT_SPACE, isValidNodeId, PROTOCOL_VERSION, SPACE_RE, type ServerMessage } from '@ofs/core';
+import {
+  DEFAULT_SPACE,
+  isValidNodeId,
+  PROTOCOL_VERSION,
+  SPACE_RE,
+  WS_CLOSE_ACCESS,
+  WS_PROTOCOL,
+  type ServerMessage,
+} from '@ofs/core';
+import { AccessError } from './access.ts';
 import type { Metrics } from './metrics.ts';
 
 interface Client {
   readonly socket: WebSocket;
   /** The device behind the socket, when it said (`&replica=`); used only for "online" in the devices list. */
   readonly replica: string | null;
+  /** The key that opened it (null in an open space), so revoking the key can close it. */
+  readonly keyId: string | null;
   alive: boolean;
 }
 
@@ -25,6 +36,8 @@ export class PokeHub {
     private readonly headOf: (space: string) => number,
     private readonly metrics: Metrics,
     heartbeatMs: number,
+    /** Returns the id of the key used (null in an open space); throws AccessError to refuse. */
+    private readonly authorize: (space: string, key: string | null) => string | null = () => null,
   ) {
     this.timer = setInterval(() => this.heartbeat(), heartbeatMs);
     this.timer.unref();
@@ -40,12 +53,24 @@ export class PokeHub {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return true;
     }
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.add(space, replica, ws));
+    // `Sec-WebSocket-Protocol: ofs, <key>`. The server answers with the first one
+    // only, so the key is never echoed.
+    const offered = (req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
+    const key = offered[0] === WS_PROTOCOL ? (offered[1] ?? null) : null;
+    let keyId: string | null;
+    try {
+      keyId = this.authorize(space, key);
+    } catch (err) {
+      if (!(err instanceof AccessError)) throw err;
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return true;
+    }
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.add(space, replica, keyId, ws));
     return true;
   }
 
-  private add(space: string, replica: string | null, socket: WebSocket): void {
-    const client: Client = { socket, replica, alive: true };
+  private add(space: string, replica: string | null, keyId: string | null, socket: WebSocket): void {
+    const client: Client = { socket, replica, keyId, alive: true };
     let set = this.spaces.get(space);
     if (!set) this.spaces.set(space, (set = new Set()));
     set.add(client);
@@ -64,6 +89,13 @@ export class PokeHub {
     for (const client of this.spaces.get(space) ?? []) {
       this.send(client, { type: 'poke', head });
       this.metrics.wsPokes.inc();
+    }
+  }
+
+  /** Close the sockets opened with this key (null: those opened without one). */
+  closeForKey(space: string, keyId: string | null): void {
+    for (const client of this.spaces.get(space) ?? []) {
+      if (client.keyId === keyId) client.socket.close(WS_CLOSE_ACCESS, 'access revoked');
     }
   }
 

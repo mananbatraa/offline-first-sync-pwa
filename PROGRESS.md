@@ -236,3 +236,26 @@ Test status: core 116, server 146, client 78 vitest (340); Playwright 13 (26/26 
 
 Next ideas: multi-hunk `textDelta` (two changes far apart in one save re-insert the text between them);
 tombstone collection with snapshot merges that replace text fields instead of joining them.
+
+## Improvement run (Dec 29, 1:20 PM): private spaces and invite links
+
+Done:
+
+- Core `access.ts`: roles viewer < editor < owner, key format, WebSocket subprotocol and close code, hand-written
+  response parsers; `createKeySchema` (zod, server only); `SyncResponse.access` in private spaces.
+- Server: `AccessControl` (`server/src/access.ts`) over a `space_keys` table (SHA-256 of the key, role, label) in both
+  stores. A space is open until its first owner key. `GET /api/access`, `GET|POST|DELETE /api/keys`; sync, docs,
+  devices, stats and `/ws` check the key (401 / 403) before anything is stored. Revoking a key, or making a space
+  private, closes the sockets concerned (4401). `ADMIN_TOKEN` acts as an owner key everywhere; the default space
+  can only be made private with it; the last owner key cannot be revoked. Metric `ofs_access_denied_total`.
+- Client: `SpaceAccess` (`lib/access.ts`) keeps the key in IndexedDB `meta` (so the service worker has it), takes it
+  from `#key=` and strips the address bar, never swaps a key for a weaker one, saves the owner key before claiming.
+  Controller state `locked` (401: no retries until the key changes). The engine sends no ops with a view-only key
+  and holds the outbox. `AccessPanel` + `LockedBanner`; view-only UI.
+- Existing databases need no migration step (new table, optional `meta` fields); existing spaces stay open.
+
+Test status: core 128, server 163, client 95 vitest (386); Playwright 16 (64/64 with `--repeat-each 4 --workers 4`);
+eslint, prettier, tsc clean; bundle 83.7 / 12.5 KiB gzip (budget 92 / 13); smoke.sh 18/18.
+
+Next ideas: bind a replica id to the key that first used it (an editor can still push as another replica id);
+multi-hunk `textDelta`; expiring invite links.

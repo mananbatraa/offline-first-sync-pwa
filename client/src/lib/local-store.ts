@@ -22,6 +22,7 @@ import {
   type JsonValue,
   type Op,
   type RejectedOp,
+  type Role,
   type SnapshotCursor,
   type SyncResponse,
   type VersionVector,
@@ -41,6 +42,10 @@ export interface Meta {
   readonly lastSyncAt: number | null;
   /** Progress through a server snapshot that is being downloaded in pages. */
   readonly snapshot?: SnapshotCursor;
+  /** This device's key for a private space. */
+  readonly key?: string;
+  /** What the server last said the key allows; absent in an open space. */
+  readonly access?: Role;
 }
 
 export interface StoredConflict extends Conflict {
@@ -72,7 +77,7 @@ export interface ApplySummary {
   readonly refused: number;
   readonly conflicts: readonly Conflict[];
   readonly rejected: readonly RejectedOp[];
-  /** Whether any document changed. */
+  /** Whether any document (or this device's access) changed. */
   readonly changed: boolean;
 }
 
@@ -139,6 +144,27 @@ export class LocalStore {
     return meta;
   }
 
+  /** Store this device's key (null forgets it). What it allows is learned on the next sync. */
+  async setKey(key: string | null): Promise<void> {
+    await this.patchMeta((meta) => {
+      const { key: _key, access: _access, ...rest } = meta;
+      void _key;
+      void _access;
+      return key === null ? rest : { ...rest, key };
+    });
+  }
+
+  /** Remember that the server only lets this device read. */
+  async setViewOnly(): Promise<void> {
+    await this.patchMeta((meta) => ({ ...meta, access: 'viewer' }));
+  }
+
+  private async patchMeta(patch: (meta: Meta) => Meta): Promise<void> {
+    const tx = this.db.transaction('meta', 'readwrite');
+    await tx.store.put(patch((await tx.store.get('meta'))!), 'meta');
+    await tx.done;
+  }
+
   /**
    * Record a local edit: returns the operation that now waits in the outbox, or
    * null when nothing changed (every field was a text field already at that text).
@@ -151,6 +177,7 @@ export class LocalStore {
   ): Promise<Op | null> {
     const tx = this.db.transaction(['meta', 'docs', 'outbox'], 'readwrite');
     const meta = (await tx.objectStore('meta').get('meta'))!;
+    if (meta.access === 'viewer') throw new Error('This device has view-only access to this space.');
     const docs = tx.objectStore('docs');
     const key = docKey(collection, docId);
     const current = await docs.get(key);
@@ -346,10 +373,17 @@ export class LocalStore {
       }
     }
 
-    const { snapshot: _done, ...rest } = meta;
+    const { snapshot: _done, access: before, ...rest } = meta;
     void _done;
+    if (before !== res.access) changed = true;
     await metaStore.put(
-      { ...rest, ...(snapshot ? { snapshot } : {}), cursor: Math.max(meta.cursor, res.cursor), lastSyncAt: now },
+      {
+        ...rest,
+        ...(snapshot ? { snapshot } : {}),
+        ...(res.access ? { access: res.access } : {}),
+        cursor: Math.max(meta.cursor, res.cursor),
+        lastSyncAt: now,
+      },
       'meta',
     );
     await tx.done;

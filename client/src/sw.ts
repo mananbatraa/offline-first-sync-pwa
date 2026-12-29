@@ -4,7 +4,7 @@ import { cleanupOutdatedCaches, createHandlerBoundToURL, precacheAndRoute } from
 import { NavigationRoute, registerRoute } from 'workbox-routing';
 import { broadcastChannel } from './lib/channel.ts';
 import { dbNameFor, LocalStore } from './lib/local-store.ts';
-import { httpTransport, SyncEngine, webLock } from './lib/sync-engine.ts';
+import { httpTransport, SyncEngine, SyncHttpError, webLock } from './lib/sync-engine.ts';
 import { BACKGROUND_SYNC_PREFIX, lockName } from './lib/names.ts';
 
 declare const self: ServiceWorkerGlobalScope & { __WB_MANIFEST: (string | { url: string; revision: string | null })[] };
@@ -55,6 +55,9 @@ async function backgroundSync(space: string): Promise<void> {
     const summary = await engine.sync();
     channel.post({ type: 'synced', source: 'service-worker', at: Date.now() });
     if (summary.changed || summary.pushed > 0) channel.post({ type: 'changed', source: 'service-worker' });
+  } catch (err) {
+    // The key was revoked: the browser retrying would not help, the user needs a new link.
+    if (!(err instanceof SyncHttpError && err.status === 401)) throw err;
   } finally {
     channel.close();
     store.close();

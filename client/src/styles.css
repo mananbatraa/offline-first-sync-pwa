@@ -240,6 +240,36 @@ button.ghost {
   color: var(--muted);
   margin: 4px 0;
 }
+main > .banner {
+  margin-bottom: 10px;
+}
+.pill-locked {
+  background: #fbe9e9;
+  color: var(--bad);
+}
+.locked p {
+  margin: 0 0 8px;
+}
+.locked form,
+.access .invite {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+.locked input,
+.access .invite input {
+  flex: 1;
+  min-width: 160px;
+}
+.access .invite-link {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+}
+.access li .danger {
+  margin-left: auto;
+}
 footer {
   margin-top: 24px;
   color: var(--muted);

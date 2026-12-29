@@ -5,6 +5,7 @@ import {
   opId,
   PROTOCOL_VERSION,
   type Op,
+  type Role,
   type SyncResponse,
 } from '@ofs/core';
 import { formatZodError, opSchema, syncRequestSchema } from '@ofs/core/validation';
@@ -44,10 +45,15 @@ export class SyncService {
     this.now = opts.now ?? Date.now;
   }
 
-  sync(body: unknown): SyncOutcome {
+  /**
+   * `authorize` decides whether the caller may use the space (and push to it) by
+   * throwing or returning its role; it runs before anything is read or written.
+   */
+  sync(body: unknown, authorize?: (space: string, pushes: boolean) => Role | null): SyncOutcome {
     const parsed = syncRequestSchema.safeParse(body);
     if (!parsed.success) throw new BadRequestError(formatZodError(parsed.error));
     const req = parsed.data;
+    const access = authorize?.(req.space, req.ops.length > 0) ?? null;
     const now = this.now();
 
     const items: PushItem[] = req.ops.map((raw): PushItem => {
@@ -83,6 +89,7 @@ export class SyncService {
       rejected: result.rejected,
       repairs: result.repairs,
       serverTime: now,
+      ...(access ? { access } : {}),
     } as const;
 
     if (req.cursor < this.store.compactedAt(req.space)) {

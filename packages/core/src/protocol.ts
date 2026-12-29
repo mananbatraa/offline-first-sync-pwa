@@ -1,4 +1,5 @@
 import type { DocState, Op } from './ops.ts';
+import type { Role } from './access.ts';
 import type { VersionVector } from './version-vector.ts';
 
 /**
@@ -13,6 +14,9 @@ import type { VersionVector } from './version-vector.ts';
  * GET /ws (WebSocket)  server -> client: ServerMessage
  *   A "poke" with the log head whenever new operations are appended, so open
  *   clients pull right away instead of polling.
+ *
+ * Private spaces need a key (see `./access.ts`): 401 without a valid one, 403 when
+ * a view-only key pushes operations.
  *
  * Log compaction: the server may fold the oldest part of its log into a
  * snapshot (merged documents plus the version vector of everything folded) and
@@ -94,6 +98,8 @@ export interface SyncResponse {
    * response cursor stays put until the last page, which moves it to `at`.
    */
   readonly snapshot?: SnapshotPage;
+  /** What the caller's key allows; absent in an open space (see `./access.ts`). */
+  readonly access?: Role;
 }
 
 export type ServerMessage = { type: 'hello'; head: number; protocol: number } | { type: 'poke'; head: number };

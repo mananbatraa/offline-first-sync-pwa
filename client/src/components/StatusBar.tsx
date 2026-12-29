@@ -7,6 +7,7 @@ const LABELS: Record<SyncStatus['state'], string> = {
   idle: 'Synced',
   syncing: 'Syncing…',
   error: 'Retrying',
+  locked: 'Locked',
 };
 
 export function StatusBar({
@@ -14,6 +15,7 @@ export function StatusBar({
   replica,
   deviceName,
   onRename,
+  readOnly = false,
   space,
   onToggleOffline,
   onSyncNow,
@@ -23,6 +25,8 @@ export function StatusBar({
   /** This device's friendly name, if it has one. */
   deviceName: string | null;
   onRename: (name: string) => Promise<void>;
+  /** View-only access: a device name is an edit too. */
+  readOnly?: boolean;
   space: string;
   onToggleOffline: (offline: boolean) => void;
   onSyncNow: () => void;
@@ -39,7 +43,7 @@ export function StatusBar({
         <h1>Offline Tasks</h1>
         <span className="meta">
           space <code data-testid="space">{space}</code> · device{' '}
-          <DeviceName replica={replica} name={deviceName} onRename={onRename} />
+          <DeviceName replica={replica} name={deviceName} onRename={onRename} readOnly={readOnly} />
         </span>
       </div>
       <div className="sync">
@@ -79,10 +83,12 @@ function DeviceName({
   replica,
   name,
   onRename,
+  readOnly,
 }: {
   replica: string;
   name: string | null;
   onRename: (name: string) => Promise<void>;
+  readOnly: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -124,18 +130,20 @@ function DeviceName({
       <code data-testid="replica" title="Replica id: this browser profile's identity in the operation log">
         {replica}
       </code>{' '}
-      <button
-        type="button"
-        className="link"
-        onClick={() => {
-          setDraft(name ?? '');
-          closed.current = false;
-          setEditing(true);
-        }}
-        data-testid="device-rename"
-      >
-        {name === null ? 'name this device' : 'rename'}
-      </button>
+      {!readOnly && (
+        <button
+          type="button"
+          className="link"
+          onClick={() => {
+            setDraft(name ?? '');
+            closed.current = false;
+            setEditing(true);
+          }}
+          data-testid="device-rename"
+        >
+          {name === null ? 'name this device' : 'rename'}
+        </button>
+      )}
     </>
   );
 }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { checkKeyLabel, KEY_RE, ROLES } from './access.ts';
 import { isValidHlc, isValidNodeId } from './hlc.ts';
 import { opId, type JsonValue } from './ops.ts';
 import { validateAuthor, validateFields } from './schema.ts';
@@ -94,6 +95,22 @@ export const syncRequestSchema = z
       }
     });
   });
+
+/** POST /api/keys. */
+export const createKeySchema = z
+  .object({
+    space: z.string().regex(SPACE_RE, 'invalid space id').default(DEFAULT_SPACE),
+    role: z.enum(ROLES),
+    label: z
+      .string()
+      .superRefine((label, ctx) => {
+        const problem = checkKeyLabel(label);
+        if (problem) ctx.addIssue({ code: 'custom', message: problem });
+      })
+      .default(''),
+    key: z.string().regex(KEY_RE, 'invalid key').optional(),
+  })
+  .strict();
 
 export const serverMessageSchema: z.ZodType<ServerMessage> = z.discriminatedUnion('type', [
   z.object({ type: z.literal('hello'), head: z.number().int().nonnegative(), protocol: z.number().int() }),

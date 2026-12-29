@@ -62,11 +62,17 @@ Workbox precaching, `ws`, and `zod` on the server only).
 
   <img src="docs/devices.png" alt="The Devices panel: this device online and up to date, the phone last synced just now with 1 change to download" width="560">
 
-- **Small client.** 81 KiB gzipped JavaScript and a 12 KiB service worker. Wire validation (`zod`)
+- **Small client.** 84 KiB gzipped JavaScript and a 12 KiB service worker. Wire validation (`zod`)
   lives in `@ofs/core/validation`, which only the server imports; CI fails if the bundle grows past its
   budget or `zod` leaks back in ([`scripts/check-bundle.mjs`](scripts/check-bundle.mjs)).
 - **Spaces.** `?space=team-1` gives an independent dataset (own log, own pokes, own IndexedDB
   database). Tests use one space each.
+- **Private spaces and invite links.** A space is open until someone presses "Make this space private".
+  From then on it needs a key, handed out as links that allow viewing, editing or owning, and that an owner
+  can revoke one by one; revoking closes that link's live connections at once. A device that loses access keeps
+  its data and unsent edits, and sends them if it gets a new link ([details](#private-spaces)).
+
+  <img src="docs/sharing.png" alt="The Sharing panel of a private space: a form to create a link, the new link, and three keys: this laptop (owner), Anna (can edit) and Parents (can view), with Revoke buttons" width="560">
 
 ## Architecture
 
@@ -293,6 +299,55 @@ Why this stays correct:
   folded operation is acknowledged as a duplicate. (What is lost is the check that a _different_
   operation reuses that sequence number; a correct client never does that.)
 
+## Private spaces
+
+A key is a **bearer capability**: 256 random bits that carry one role. There are no accounts or passwords,
+which fits an app that must open with no network and has nothing else to know about its users.
+
+| Role   | Pull, list devices | Push edits | Create and revoke keys |
+| ------ | :----------------: | :--------: | :--------------------: |
+| viewer |        yes         |            |                        |
+| editor |        yes         |    yes     |                        |
+| owner  |        yes         |    yes     |          yes           |
+
+```mermaid
+sequenceDiagram
+  participant A as Owner's device
+  participant S as Sync server
+  participant B as Guest's device
+  A->>A: make a random key, save it in IndexedDB
+  A->>S: POST /api/keys {role: owner, key}
+  Note over S: space is now private<br/>stores SHA-256(key), closes keyless sockets
+  B->>S: POST /api/sync (no key)
+  S-->>B: 401: the app locks, edits stay in the outbox
+  A->>S: POST /api/keys {role: editor, key: K}
+  A--)B: link /?space=team#key=K (chat, email)
+  B->>B: save K in IndexedDB, drop it from the address bar
+  B->>S: POST /api/sync, Authorization: Bearer K
+  S-->>B: outbox accepted, others' ops, access: editor
+```
+
+- **Where the key travels.** It is in the link's fragment, which browsers do not send to servers, then in the
+  `Authorization` header. A browser cannot set headers on a WebSocket, so there it is offered as a second
+  subprotocol (`ofs, <key>`; the server answers `ofs` only). It never appears in a URL the server could log.
+- **What the server stores.** The SHA-256 of each key, its role and label. A fast hash is enough because a
+  random 256-bit key cannot be guessed the way a password can.
+- **Losing the answer is safe.** The owner's device picks its key and saves it _before_ asking. If the response
+  to "make private" is lost, the space may already be closed, and that saved key is the one that opens it.
+- **A weaker link never replaces a stronger key.** An owner who tries out the view-only link they just made
+  keeps the owner key. A link does replace a key that has been revoked.
+- **Refused is not rejected.** 401 and 403 are decided before any operation is stored, so sequence numbers are not
+  used up and the outbox stays intact. The app stops retrying on 401 (it would only fail again) until the key changes.
+  With a view-only key it goes on pulling and holds back edits made earlier.
+- **Nobody gets stuck.** The last owner key cannot be revoked, and `ADMIN_TOKEN` counts as an owner key in every
+  space, so an operator can issue a new one. The default space can only be made private with that token,
+  because everyone who opens the app without `?space=` shares it.
+
+What this does not do: revoking a link stops syncing but cannot erase what a device already downloaded; data is
+not end-to-end encrypted, so the server's operator can read it; and keys identify links, not people, so two editors
+are only as distinguishable as their replica ids, which a modified client could fake. An open space can be claimed by
+anyone who knows its name, which is no more than they could already do to its contents.
+
 ## Running it
 
 Requires Node 22.13+ (for the built-in `node:sqlite`).
@@ -353,7 +408,14 @@ docker compose up --build                 # http://localhost:8787, log stored in
 | `POST /api/admin/compact?space=…&retain=N`    | Compact now, keeping the newest `N` ops (default 0). Needs `Authorization: Bearer $ADMIN_TOKEN`.             |
 | `DELETE /api/admin/devices?space=…&replica=…` | Forget a device: it leaves the devices list and stops holding back compaction (404 if unknown). Admin token. |
 | `GET /metrics`                                | Prometheus metrics (requests, ops appended/duplicate/rejected/compacted, snapshot docs served, latency).     |
+| `GET /api/access?space=…`                     | Whether the space is private and what the caller's key allows.                                               |
+| `GET /api/keys?space=…`                       | The space's keys: id, role, label, creation time, never the key. Owner only.                                 |
+| `POST /api/keys`                              | Create a key: `{space, role, label?, key?}`. The first one must be an owner key and makes the space private. |
+| `DELETE /api/keys?space=…&id=…`               | Revoke a key and close its WebSockets (404 if unknown, 409 for the last owner key). Owner only.              |
 | `GET /healthz`                                | Liveness.                                                                                                    |
+
+In a private space, `/api/sync`, `/ws` and every `?space=` endpoint above need a key: `Authorization: Bearer <key>`
+(subprotocols `ofs, <key>` for `/ws`). The answer is 401 without a valid key and 403 when its role is too low.
 
 ## Tests
 
@@ -363,15 +425,15 @@ npx playwright test      # end-to-end against the production build (run npm run 
 npm run lint && npm run typecheck && npm run format:check
 ```
 
-| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------ | ----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/core` (vitest) |   116 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries; text CRDT: any edit sequence reaches its target (UTF-16 surrogate pairs intact), 3 replicas editing text at random positions converge under random causal delivery and equal the join of their states, `joinText` join laws, concurrent runs at one spot are not interleaved, the schema refuses whole strings and malformed edits; authorship runs always add up to the visible text and credit concurrent edits to their devices.                                                                                             |
-| `server` (vitest)        |   146 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer, including the device watermark (recently seen devices hold the fold at their cursor, old ones do not, minOps still applies); HTTP errors (400/401/405/413/415), admin endpoints (compact, forget a device), static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route, the run command).                                                                                                                                                                                                                 |
-| `client` (vitest)        |    78 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge (titles, flags and notes text, with random compactions), offline notes edits merge with no conflict, a refused text edit and a later edit built on it still converge, a notes draft keeps a remote edit that landed while typing, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including the notes authors view and legend, naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update). |
-| Playwright (Chromium)    |    13 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; two devices edit the same notes offline and both edits survive, each credited to its device in the authors view; a device typing notes keeps the other device's edit that arrives mid-typing; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs.                                                |
+| Suite                    | Tests | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------ | ----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/core` (vitest) |   128 | HLC monotonicity and causality (fast-check); version-vector join laws; merge commutativity for any delivery order; a randomized 3-replica simulation with skewed, backwards clocks that must converge with the server, also with random log compactions; snapshot of a prefix + remaining ops ≡ all ops; the hand-written client message parser agrees with the zod schema; device-name rules; the devices-list parser drops malformed entries; text CRDT: any edit sequence reaches its target (UTF-16 surrogate pairs intact), 3 replicas editing text at random positions converge under random causal delivery and equal the join of their states, `joinText` join laws, concurrent runs at one spot are not interleaved, the schema refuses whole strings and malformed edits; authorship runs always add up to the visible text and credit concurrent edits to their devices; roles, key requests and the access parsers.                                                                                                                                                                                                                               |
+| `server` (vitest)        |   163 | Same store contract run against SQLite and memory (duplicates, gaps, refusals, rollback, persistence, compaction, snapshot paging, retries of folded ops); protocol paging, snapshot continuation and restart, skew guard; compaction policy and timer, including the device watermark (recently seen devices hold the fold at their cursor, old ones do not, minOps still applies); HTTP errors (400/401/405/413/415), admin endpoints (compact, forget a device), static caching, path traversal, WebSocket pokes per space; device presence (store contract, batched flushes that only move forward and retry after a failed write, online via the socket, snapshot flag); README drift (every env var with its real default, every route, the run command); private spaces: the full role × endpoint matrix, a refused push leaves no trace, keys never reach the database file, idempotent claims, sockets closed on revocation.                                                                                                                                                                                                                         |
+| `client` (vitest)        |    95 | IndexedDB store with `fake-indexeddb` (atomic writes, two tabs racing for sequence numbers, repairs); engine against the real sync service in-process (lost responses, batching, random 3-device interleavings converge (titles, flags and notes text, with random compactions), offline notes edits merge with no conflict, a refused text edit and a later edit built on it still converge, a notes draft keeps a remote edit that landed while typing, snapshot bootstrap over pages, resuming an interrupted snapshot, offline edits across a compaction); controller timing with fake timers (debounce, backoff with jitter, pokes, reconnects); React UI with Testing Library (including the notes authors view and legend, naming the device and the Devices panel: backlog, refresh after a sync, last list kept offline, fetch errors); the service worker update watcher against fake registrations (first install, waiting worker, another tab applying the update); access: locked and view-only devices hold their edits and send them later, a weaker link never replaces the owner key, a lost "make private" answer, no retries while locked. |
+| Playwright (Chromium)    |    16 | Reload offline from the service worker; offline edits sync on reconnect; two devices edit the same task offline and converge with the conflict shown and restorable; two devices edit the same notes offline and both edits survive, each credited to its device in the authors view; a device typing notes keeps the other device's edit that arrives mid-typing; tabs share data while offline; **Background Sync fired through the DevTools protocol** pushes the outbox with the page itself offline; a new device bootstraps from a compacted snapshot; a device offline across a compaction converges; the Devices panel shows a device that went offline as 2 changes behind, then up to date and online after it reconnects; **deploying a second build** to a live server: both tabs are offered the update, the new worker waits, Reload moves each tab over and an unsynced write made before the update still syncs; private spaces: going private locks a connected device, an invite link unlocks it and sends its waiting edit, revoking cuts it off live, view-only, background sync with the stored key.                                     |
 
 CI (GitHub Actions) runs lint, format, type-check, unit tests, build and the bundle budget, then the Playwright suite,
-then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (16 checks,
+then builds the Docker image and runs [`scripts/smoke.sh`](scripts/smoke.sh) against it (18 checks,
 including compaction and a snapshot bootstrap, then a restart to check the log and the snapshot survive
 on the volume).
 
@@ -436,16 +498,17 @@ number of edits per document, which is exactly what a long-lived task list accum
   re-insert the text between them, which is credited to the device that saved, and a concurrent edit
   inside that stretch keeps its own characters but loses the ones it was positioned among. Saving often
   (on blur) keeps this small; a multi-hunk diff would remove it.
-- **Security.** Spaces are not authenticated: anyone who knows a space id can read and write it. A real
-  deployment would put the sync endpoint behind auth and map users to spaces. The server does validate
-  every op against the task schema, bounds sizes, and sends a strict CSP.
+- **Security.** Spaces are open by default and can be made [private](#private-spaces); use an unguessable name or
+  make the space private before putting anything in it that others should not see. The server validates every op
+  against the task schema, bounds sizes, and sends a strict CSP (which also protects the key in IndexedDB from
+  injected scripts). It does not rate-limit; put it behind a proxy that does.
 
 ## Project layout
 
 ```
-packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · text.ts (text CRDT) · schema.ts · protocol.ts · validation.ts (zod, server only)
-server/src          sync-service.ts · store.ts (SQLite) · memory-store.ts · compaction.ts · presence.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
-client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/sw-update.ts · lib/devices.ts · lib/presence.ts · sw.ts · App.tsx · components/
+packages/core/src   hlc.ts · version-vector.ts · ops.ts (merge) · text.ts (text CRDT) · access.ts (roles, keys) · schema.ts · protocol.ts · validation.ts (zod, server only)
+server/src          sync-service.ts · access.ts (private spaces) · store.ts (SQLite) · memory-store.ts · compaction.ts · presence.ts · app.ts (HTTP) · hub.ts (WS) · metrics.ts
+client/src          lib/local-store.ts · lib/sync-engine.ts · lib/controller.ts · lib/access.ts · lib/sw-update.ts · lib/devices.ts · lib/presence.ts · sw.ts · App.tsx · components/
 e2e/                Playwright specs
 scripts/            smoke.sh · bench.mjs · screenshots.mjs (README images) · check-bundle.mjs
 ```

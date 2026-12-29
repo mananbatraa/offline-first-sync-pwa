@@ -16,13 +16,17 @@ export function TaskItem({
   onUpdate,
   replica = '',
   names = new Map(),
+  readOnly = false,
 }: {
   task: TaskView;
   onUpdate: (patch: TaskPatch) => Promise<void>;
   /** This device's replica id and the device names, to say who typed which part of the notes. */
   replica?: string;
   names?: DeviceNames;
+  /** View-only access to the space. */
+  readOnly?: boolean;
 }) {
+  const fixed = readOnly || task.deleted;
   const [title, setTitle] = useState(task.title);
   const [editingTitle, setEditingTitle] = useState(false);
   const [notes, setNotes] = useState(task.notes);
@@ -74,7 +78,7 @@ export function TaskItem({
             setDone(e.target.checked);
             void onUpdate({ done: e.target.checked });
           }}
-          disabled={task.deleted}
+          disabled={fixed}
           data-testid="task-done"
         />
         <input
@@ -82,7 +86,7 @@ export function TaskItem({
           aria-label="Title"
           value={title}
           maxLength={TITLE_MAX}
-          disabled={task.deleted}
+          disabled={fixed}
           onFocus={() => setEditingTitle(true)}
           onChange={(e) => setTitle(e.target.value)}
           onBlur={() => void commitTitle()}
@@ -98,7 +102,7 @@ export function TaskItem({
         <select
           aria-label="Priority"
           value={priority}
-          disabled={task.deleted}
+          disabled={fixed}
           onChange={(e) => {
             const next = e.target.value as Priority;
             setPriority(next);
@@ -115,7 +119,7 @@ export function TaskItem({
         <button type="button" className="ghost" onClick={() => setShowNotes((s) => !s)} data-testid="task-notes-toggle">
           Notes
         </button>
-        {task.deleted ? (
+        {readOnly ? null : task.deleted ? (
           <button type="button" onClick={() => void onUpdate({ deleted: false })} data-testid="task-restore">
             Restore
           </button>
@@ -138,7 +142,7 @@ export function TaskItem({
           onClick={() => setShowAuthors((s) => !s)}
           data-testid="task-authors-toggle"
         >
-          {showAuthors ? 'Edit notes' : 'Who wrote what'}
+          {showAuthors ? (readOnly ? 'Show notes' : 'Edit notes') : 'Who wrote what'}
         </button>
       )}
       {showNotes && showAuthors && task.notes !== '' && (
@@ -150,7 +154,7 @@ export function TaskItem({
           value={notes}
           maxLength={NOTES_MAX}
           rows={3}
-          disabled={task.deleted}
+          disabled={fixed}
           onFocus={() => {
             notesBase.current = { text: task.notes, state: task.notesState };
             setEditingNotes(true);

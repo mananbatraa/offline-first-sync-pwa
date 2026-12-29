@@ -2,7 +2,8 @@ import { MAX_OPS_PER_REQUEST, PROTOCOL_VERSION, type Conflict, type SyncRequest,
 import type { LocalStore } from './local-store.ts';
 
 export interface Transport {
-  sync(req: SyncRequest, signal?: AbortSignal): Promise<SyncResponse>;
+  /** `key` opens a private space. */
+  sync(req: SyncRequest, signal?: AbortSignal, key?: string): Promise<SyncResponse>;
 }
 
 export class SyncHttpError extends Error {
@@ -22,10 +23,10 @@ export class SyncHttpError extends Error {
 /** POST /api/sync over fetch. Works in pages, workers and the service worker. */
 export function httpTransport(baseUrl = ''): Transport {
   return {
-    async sync(req, signal) {
+    async sync(req, signal, key) {
       const res = await fetch(`${baseUrl}/api/sync`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
         body: JSON.stringify(req),
         signal: signal ?? null,
         cache: 'no-store',
@@ -105,8 +106,9 @@ export class SyncEngine {
       signal?.throwIfAborted();
       rounds++;
       const meta = await this.store.meta();
-      const ops = await this.store.pending(this.batchSize);
-      const res = await this.transport.sync(
+      // With a view-only key, edits made before stay in the outbox and only pulls are sent.
+      const ops = meta.access === 'viewer' ? [] : await this.store.pending(this.batchSize);
+      const request = this.transport.sync(
         {
           protocol: PROTOCOL_VERSION,
           space: this.opts.space,
@@ -116,7 +118,17 @@ export class SyncEngine {
           ...(meta.snapshot ? { snapshot: meta.snapshot } : {}),
         },
         signal,
+        meta.key,
       );
+      let res: SyncResponse;
+      try {
+        res = await request;
+      } catch (err) {
+        if (!(err instanceof SyncHttpError && err.status === 403 && ops.length > 0)) throw err;
+        await this.store.setViewOnly();
+        changed = true;
+        continue;
+      }
       const summary = await this.store.applyResponse(res, this.now());
       pushed += summary.acked;
       rejected += summary.refused;
@@ -127,7 +139,7 @@ export class SyncEngine {
       const more = res.cursor < res.head;
       const stuck = ops.length > 0 && summary.acked + summary.refused === 0;
       if (stuck) throw new Error(`server accepted none of ${ops.length} pending operations`);
-      if (!more && (await this.store.pendingCount()) === 0) break;
+      if (!more && (res.access === 'viewer' || (await this.store.pendingCount()) === 0)) break;
     }
     return { pushed, pulled, conflicts, rejected, changed, rounds };
   }

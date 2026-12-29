@@ -10,6 +10,7 @@ export function ConflictsPanel({
   tasks,
   replica,
   devices,
+  readOnly = false,
   onRestore,
   onDismiss,
   onClear,
@@ -19,6 +20,8 @@ export function ConflictsPanel({
   tasks: Task[];
   replica: string;
   devices: DeviceNames;
+  /** View-only access: overwritten values are shown, but cannot be restored. */
+  readOnly?: boolean;
   onRestore: (c: StoredConflict) => Promise<void>;
   onDismiss: (c: StoredConflict) => Promise<void>;
   onClear: () => Promise<void>;
@@ -46,9 +49,11 @@ export function ConflictsPanel({
                 <strong>{titleOf(c.docId)}</strong> · <em>{c.field}</em>: kept {show(c.kept.value)} from{' '}
                 {who(c.kept.replica)}, overwrote {show(c.discarded.value)} from {who(c.discarded.replica)}
                 <span className="actions">
-                  <button type="button" onClick={() => void onRestore(c)} data-testid="conflict-restore">
-                    Use {show(c.discarded.value)}
-                  </button>
+                  {!readOnly && (
+                    <button type="button" onClick={() => void onRestore(c)} data-testid="conflict-restore">
+                      Use {show(c.discarded.value)}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="ghost"

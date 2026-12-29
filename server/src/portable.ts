@@ -13,4 +13,5 @@ export type {
   StoredPresence,
 } from './store-types.ts';
 export { compactSpaces, type CompactionPolicy } from './compaction.ts';
+export { AccessControl, AccessError } from './access.ts';
 export { SyncService, BadRequestError } from './sync-service.ts';

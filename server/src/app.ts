@@ -4,7 +4,19 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
-import { DEFAULT_SPACE, docValues, isValidNodeId, MAX_DEVICES_LISTED, SPACE_RE, type DevicesResponse } from '@ofs/core';
+import {
+  DEFAULT_SPACE,
+  docValues,
+  isValidNodeId,
+  MAX_DEVICES_LISTED,
+  SPACE_RE,
+  type AccessResponse,
+  type DevicesResponse,
+  type KeysResponse,
+  type Role,
+} from '@ofs/core';
+import { createKeySchema, formatZodError } from '@ofs/core/validation';
+import { AccessControl, AccessError, type Caller } from './access.ts';
 import { Compactor } from './compaction.ts';
 import type { Config } from './config.ts';
 import { PokeHub } from './hub.ts';
@@ -56,7 +68,13 @@ const SECURITY_HEADERS: Record<string, string> = {
 export function createApp(config: Config, store: OpStore): App {
   const metrics = new Metrics();
   const service = new SyncService(store, { maxClockSkewMs: config.maxClockSkewMs });
-  const hub = new PokeHub((space) => store.head(space), metrics, config.heartbeatMs);
+  const access = new AccessControl(store);
+  const hub = new PokeHub(
+    (space) => store.head(space),
+    metrics,
+    config.heartbeatMs,
+    (space, key) => denied(() => access.check(space, key, 'viewer')).keyId,
+  );
   const presence = new PresenceTracker(store);
   const staticRoot = config.staticDir ? resolve(config.staticDir) : '';
   const compactor = new Compactor(
@@ -84,6 +102,24 @@ export function createApp(config: Config, store: OpStore): App {
     () => presence.flush(),
   );
 
+  /** Count refusals on their way out. */
+  function denied<T>(fn: () => T): T {
+    try {
+      return fn();
+    } catch (err) {
+      if (err instanceof AccessError && err.status !== 409) metrics.accessDenied.inc({ status: String(err.status) });
+      throw err;
+    }
+  }
+
+  const isAdmin = (req: IncomingMessage) =>
+    config.adminToken !== '' && bearerMatches(req.headers.authorization, config.adminToken);
+
+  /** Check the request's key against the space; the admin token counts as an owner key. */
+  function authorize(req: IncomingMessage, space: string, needed: Role): Caller {
+    return denied(() => access.check(space, bearer(req.headers.authorization), needed, isAdmin(req)));
+  }
+
   function requireAdmin(req: IncomingMessage, method: string): void {
     if (!config.adminToken) throw new HttpError(404, 'not found');
     if (req.method !== method) throw new HttpError(405, `use ${method}`);
@@ -96,15 +132,14 @@ export function createApp(config: Config, store: OpStore): App {
 
     if (path === '/api/sync') {
       if (req.method !== 'POST') throw new HttpError(405, 'use POST');
-      if (!(req.headers['content-type'] ?? '').startsWith('application/json')) {
-        throw new HttpError(415, 'content-type must be application/json');
-      }
+      requireJson(req);
       const started = performance.now();
       const body = await readJson(req, config.maxBodyBytes);
       let outcome;
       try {
-        outcome = service.sync(body);
+        outcome = service.sync(body, (space, pushes) => authorize(req, space, pushes ? 'editor' : 'viewer').role);
       } catch (err) {
+        if (err instanceof AccessError) metrics.syncRequests.inc({ result: 'denied' });
         if (err instanceof BadRequestError) {
           metrics.syncRequests.inc({ result: 'bad_request' });
           throw new HttpError(400, err.message);
@@ -160,6 +195,28 @@ export function createApp(config: Config, store: OpStore): App {
       return sendJson(res, forgotten ? 200 : 404, { space, replica, forgotten });
     }
 
+    if (path === '/api/keys' && req.method === 'POST') {
+      requireJson(req);
+      const parsed = createKeySchema.safeParse(await readJson(req, config.maxBodyBytes));
+      if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
+      const { space } = parsed.data;
+      const { key, info, claimed } = denied(() =>
+        access.create(parsed.data, bearer(req.headers.authorization), isAdmin(req)),
+      );
+      // Devices that were using the open space have no key: their sockets must not outlive that.
+      if (claimed) hub.closeForKey(space, null);
+      return sendJson(res, 201, { space, key, ...info });
+    }
+
+    if (path === '/api/keys' && req.method === 'DELETE') {
+      const space = spaceParam(url);
+      authorize(req, space, 'owner');
+      const id = url.searchParams.get('id') ?? '';
+      const revoked = access.revoke(space, id);
+      if (revoked) hub.closeForKey(space, id);
+      return sendJson(res, revoked ? 200 : 404, { space, id, revoked });
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method not allowed');
 
     if (path === '/healthz') return sendJson(res, 200, { status: 'ok' });
@@ -182,8 +239,23 @@ export function createApp(config: Config, store: OpStore): App {
       return;
     }
 
+    if (path === '/api/access') {
+      const space = spaceParam(url);
+      const { role } = authorize(req, space, 'viewer');
+      const body: AccessResponse = { space, private: role !== null, role };
+      return sendJson(res, 200, body);
+    }
+
+    if (path === '/api/keys') {
+      const space = spaceParam(url);
+      const caller = authorize(req, space, 'owner');
+      const body: KeysResponse = { space, current: caller.keyId, keys: store.keys(space) };
+      return sendJson(res, 200, body);
+    }
+
     if (path === '/api/docs') {
       const space = spaceParam(url);
+      authorize(req, space, 'viewer');
       const collection = url.searchParams.get('collection') || 'tasks';
       const docs = store.docs(space, collection).map((d) => ({ id: d.id, values: docValues(d), fields: d.fields }));
       return sendJson(res, 200, { space, collection, head: store.head(space), docs });
@@ -191,6 +263,7 @@ export function createApp(config: Config, store: OpStore): App {
 
     if (path === '/api/devices') {
       const space = spaceParam(url);
+      authorize(req, space, 'viewer');
       presence.flush(); // read what was recorded since the last timed flush too
       const compactedAt = store.compactedAt(space);
       const online = hub.onlineReplicas(space);
@@ -209,6 +282,7 @@ export function createApp(config: Config, store: OpStore): App {
 
     if (path === '/api/stats') {
       const space = spaceParam(url);
+      authorize(req, space, 'viewer');
       return sendJson(res, 200, {
         space,
         head: store.head(space),
@@ -227,7 +301,8 @@ export function createApp(config: Config, store: OpStore): App {
     const started = Date.now();
     handle(req, res)
       .catch((err: unknown) => {
-        if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
+        if (err instanceof HttpError || err instanceof AccessError)
+          return sendJson(res, err.status, { error: err.message });
         console.error('request failed', req.method, req.url, err);
         metrics.syncRequests.inc({ result: 'error' });
         if (!res.headersSent) sendJson(res, 500, { error: 'internal error' });
@@ -269,6 +344,16 @@ export function createApp(config: Config, store: OpStore): App {
         server.close(() => resolveClose());
       }),
   };
+}
+
+function requireJson(req: IncomingMessage): void {
+  if (!(req.headers['content-type'] ?? '').startsWith('application/json')) {
+    throw new HttpError(415, 'content-type must be application/json');
+  }
+}
+
+function bearer(header: string | undefined): string | null {
+  return header?.startsWith('Bearer ') ? header.slice(7) : null;
 }
 
 function bearerMatches(header: string | undefined, token: string): boolean {

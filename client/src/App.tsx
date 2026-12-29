@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Priority } from '@ofs/core';
+import { AccessPanel, LockedBanner } from './components/AccessPanel.tsx';
 import { ConflictsPanel } from './components/ConflictsPanel.tsx';
 import { DevicesPanel } from './components/DevicesPanel.tsx';
 import { NewTask } from './components/NewTask.tsx';
@@ -10,7 +11,7 @@ import { setDeviceName } from './lib/devices.ts';
 import type { StoredConflict } from './lib/local-store.ts';
 import type { UpdateStore } from './lib/sw-update.ts';
 import { createTask, TASKS, updateTask, type TaskPatch, type TaskView } from './lib/tasks.ts';
-import { persistForcedOffline, type Runtime } from './runtime.ts';
+import { persistForcedOffline, takeInviteKey, type Runtime } from './runtime.ts';
 import { useAppData } from './useAppData.ts';
 
 type Filter = 'all' | 'open' | 'done' | 'trash';
@@ -30,9 +31,11 @@ function visible(tasks: TaskView[], filter: Filter): TaskView[] {
 }
 
 export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
-  const { tasks, conflicts, rejections, devices, status, reload } = useAppData(rt);
+  const { tasks, conflicts, rejections, devices, role, status, reload } = useAppData(rt);
   const [filter, setFilter] = useState<Filter>('all');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const readOnly = role === 'viewer';
 
   useEffect(() => {
     rt.controller.start();
@@ -44,6 +47,29 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
       window.removeEventListener('storage', onStorage);
       rt.controller.stop();
     };
+  }, [rt]);
+
+  // Opening an invite link for this space in a tab that already shows it only changes the fragment.
+  useEffect(() => {
+    const { access } = rt;
+    if (!access) return;
+    const onHash = () => {
+      const key = takeInviteKey(rt.space);
+      if (!key) return;
+      access.join(key).then(
+        (result) =>
+          setNotice(
+            result === 'kept'
+              ? 'This device already has at least the access this link gives, so it kept its own.'
+              : null,
+          ),
+        (err: unknown) =>
+          setNotice(`The invite link could not be used: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    };
+    onHash();
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, [rt]);
 
   async function run(action: () => Promise<unknown>) {
@@ -67,6 +93,7 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
         replica={rt.replica}
         deviceName={devices.get(rt.replica) ?? null}
         onRename={(name: string) => run(() => setDeviceName(rt.store, name))}
+        readOnly={readOnly}
         space={rt.space}
         onToggleOffline={(offline) => {
           persistForcedOffline(offline);
@@ -75,7 +102,24 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
         onSyncNow={() => void rt.controller.syncNow()}
       />
       <main>
-        <NewTask onCreate={(title: string, priority: Priority) => run(() => createTask(rt.store, title, priority))} />
+        {status.state === 'locked' && rt.access && <LockedBanner access={rt.access} pending={status.pending} />}
+        {notice && (
+          <p className="banner" role="status" data-testid="notice">
+            {notice}{' '}
+            <button type="button" className="link" onClick={() => setNotice(null)}>
+              OK
+            </button>
+          </p>
+        )}
+        {readOnly ? (
+          <p className="banner" data-testid="view-only">
+            You have view-only access to this space.
+            {status.pending > 0 &&
+              ` ${status.pending} change${status.pending === 1 ? '' : 's'} made on this device before cannot be sent; ask an owner for an edit link.`}
+          </p>
+        ) : (
+          <NewTask onCreate={(title: string, priority: Priority) => run(() => createTask(rt.store, title, priority))} />
+        )}
         {error && (
           <p className="error" role="alert">
             {error}
@@ -105,6 +149,7 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
               task={t}
               replica={rt.replica}
               names={devices}
+              readOnly={readOnly}
               onUpdate={(patch: TaskPatch) => run(() => updateTask(rt.store, t.id, patch))}
             />
           ))}
@@ -116,6 +161,7 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
           tasks={tasks}
           replica={rt.replica}
           devices={devices}
+          readOnly={readOnly}
           onRestore={(c: StoredConflict) =>
             run(async () => {
               await rt.store.write(TASKS, c.docId, { [c.field]: c.discarded.value });
@@ -131,7 +177,15 @@ export function App({ rt, updates }: { rt: Runtime; updates?: UpdateStore }) {
             await reload();
           }}
         />
-        {rt.fetchDevices && (
+        {rt.access && status.state !== 'locked' && (
+          <AccessPanel
+            access={rt.access}
+            role={role}
+            deviceName={devices.get(rt.replica) ?? null}
+            canReach={status.state !== 'offline'}
+          />
+        )}
+        {rt.fetchDevices && status.state !== 'locked' && (
           <DevicesPanel
             fetchDevices={rt.fetchDevices}
             replica={rt.replica}

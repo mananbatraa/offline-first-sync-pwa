@@ -4,7 +4,11 @@
  * travels over the channel. The service worker posts here after a background
  * sync, too.
  */
-export type ChannelMessage = { type: 'changed'; source: string } | { type: 'synced'; source: string; at: number };
+export type ChannelMessage =
+  | { type: 'changed'; source: string }
+  | { type: 'synced'; source: string; at: number }
+  /** This device's key for the space changed: read it again. */
+  | { type: 'key'; source: string };
 
 export interface ChangeChannel {
   post(msg: ChannelMessage): void;
