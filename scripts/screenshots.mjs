@@ -53,7 +53,9 @@ await a.locator('[data-testid=devices] summary').click();
 await a.locator('[data-testid=device-row]').nth(1).waitFor();
 await a.locator('[data-testid=device-row][data-pending="1"]').waitFor();
 await a.waitForTimeout(300);
+await a.setViewportSize({ width: 720, height: 700 });
 await a.screenshot({ path: 'docs/devices.png' });
+await a.setViewportSize({ width: 720, height: 620 });
 // Who wrote what: both devices add to one task's notes, then the laptop shows authors.
 await b.context().setOffline(false);
 const notes = async (p, title, text) => {
@@ -81,4 +83,18 @@ await notes(
 await item.getByTestId('task-authors-toggle').click();
 await a.waitForTimeout(200);
 await item.screenshot({ path: 'docs/authors.png' });
+// Sharing: make the space private, then invite two people.
+await item.getByTestId('task-authors-toggle').click();
+await a.locator('[data-testid=access] summary').click();
+await a.getByTestId('make-private').click();
+for (const [label, role] of [
+  ['Anna', 'editor'],
+  ['Parents', 'viewer'],
+]) {
+  await a.getByTestId('invite-label').fill(label);
+  await a.getByTestId('invite-role').selectOption(role);
+  await a.getByTestId('invite-create').click();
+  await a.locator(`[data-testid=key-row][data-label="${label}"]`).waitFor();
+}
+await a.getByTestId('access').screenshot({ path: 'docs/sharing.png' });
 await browser.close();

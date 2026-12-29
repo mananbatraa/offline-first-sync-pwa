@@ -7,7 +7,7 @@
 set -euo pipefail
 BASE="${1:-http://127.0.0.1:8787}"
 ADMIN_TOKEN="${ADMIN_TOKEN:-}"
-want=13
+want=15
 pass=0
 check() { echo "ok  $1"; pass=$((pass + 1)); }
 
@@ -58,6 +58,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
   -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
   "$BASE/ws?space=smoke" || true)
 [ "$code" = "101" ] && check 'websocket upgrade'
+
+# A private space: the first owner key closes it, a view-only key can pull but not push.
+private="smoke-private-$(date +%s)-$$"
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+new_key() { sed -E 's/.*"key":"(ofsk_[^"]+)".*/\1/'; }
+owner=$(curl -fsS -X POST "$BASE/api/keys" -H 'content-type: application/json' \
+  -d '{"space":"'"$private"'","role":"owner"}' | new_key)
+viewer=$(curl -fsS -X POST "$BASE/api/keys" -H 'content-type: application/json' -H "authorization: Bearer $owner" \
+  -d '{"space":"'"$private"'","role":"viewer","label":"smoke"}' | new_key)
+[ "$(status "$BASE/api/docs?space=$private")" = 401 ] &&
+  [ "$(status "$BASE/api/docs?space=$private" -H "authorization: Bearer $viewer")" = 200 ] &&
+  check 'private space needs a key'
+h4=$(printf '%015d:0000:smokeV' "$ms")
+[ "$(status -X POST "$BASE/api/sync" -H 'content-type: application/json' -H "authorization: Bearer $viewer" \
+  -d '{"protocol":1,"space":"'"$private"'","replica":"smokeV","cursor":0,"ops":[{"id":"smokeV:1","replica":"smokeV","seq":1,"hlc":"'"$h4"'","collection":"tasks","docId":"t1","fields":{"title":"no"},"deps":{"smokeV":0}}]}')" = 403 ] &&
+  check 'view-only key cannot push'
 
 if [ -n "$ADMIN_TOKEN" ]; then
   want=$((want + 3))
