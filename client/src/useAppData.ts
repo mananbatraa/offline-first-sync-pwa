@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { Role } from '@ofs/core';
 import type { SyncStatus } from './lib/controller.ts';
 import type { StoredConflict, StoredRejection } from './lib/local-store.ts';
 import { listDeviceNames, type DeviceNames } from './lib/devices.ts';
@@ -11,6 +12,8 @@ export interface AppData {
   readonly rejections: StoredRejection[];
   /** Friendly names of the devices in this space, by replica id. */
   readonly devices: DeviceNames;
+  /** What this device's key allows; null in an open space. */
+  readonly role: Role | null;
   readonly status: SyncStatus;
   readonly reload: () => Promise<void>;
 }
@@ -21,19 +24,22 @@ export function useAppData(rt: Runtime): AppData {
   const [conflicts, setConflicts] = useState<StoredConflict[]>([]);
   const [rejections, setRejections] = useState<StoredRejection[]>([]);
   const [devices, setDevices] = useState<DeviceNames>(new Map());
+  const [role, setRole] = useState<Role | null>(null);
   const [status, setStatus] = useState<SyncStatus>(rt.controller.current);
 
   const reload = useCallback(async () => {
-    const [t, c, r, d] = await Promise.all([
+    const [t, c, r, d, meta] = await Promise.all([
       listTasks(rt.store),
       rt.store.conflicts(),
       rt.store.rejections(),
       listDeviceNames(rt.store),
+      rt.store.meta(),
     ]);
     setTasks(t);
     setConflicts(c);
     setRejections(r);
     setDevices(d);
+    setRole(meta.access ?? null);
   }, [rt]);
 
   useEffect(() => {
@@ -46,5 +52,5 @@ export function useAppData(rt: Runtime): AppData {
     };
   }, [rt, reload]);
 
-  return { tasks, conflicts, rejections, devices, status, reload };
+  return { tasks, conflicts, rejections, devices, role, status, reload };
 }

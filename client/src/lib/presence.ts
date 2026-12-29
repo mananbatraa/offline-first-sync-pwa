@@ -7,11 +7,17 @@ import { parseDevicesResponse, type DevicePresence, type DevicesResponse } from 
  */
 export type DevicesFetcher = (signal?: AbortSignal) => Promise<DevicesResponse>;
 
-export function httpDevices(space: string, baseUrl = ''): DevicesFetcher {
+export function httpDevices(
+  space: string,
+  baseUrl = '',
+  key: () => Promise<string | undefined> = async () => undefined,
+): DevicesFetcher {
   return async (signal) => {
+    const bearer = await key();
     const res = await fetch(`${baseUrl}/api/devices?space=${encodeURIComponent(space)}`, {
       signal: signal ?? null,
       cache: 'no-store',
+      ...(bearer ? { headers: { authorization: `Bearer ${bearer}` } } : {}),
     });
     if (!res.ok) throw new Error(`device list: ${res.status} ${res.statusText}`);
     const parsed = parseDevicesResponse(await res.json());

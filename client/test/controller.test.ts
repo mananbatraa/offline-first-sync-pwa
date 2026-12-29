@@ -227,4 +227,41 @@ describe('SyncController', () => {
     expect(t.controller.current.pending).toBe(3);
     t.controller.stop();
   });
+
+  it('locks on 401: closes the socket and stops retrying until the key changes', async () => {
+    const t = setup();
+    t.sync.mockRejectedValue(new SyncHttpError(401, 'a key is needed'));
+    t.controller.start();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(t.controller.current).toMatchObject({ state: 'locked', nextRetryAt: null, live: false });
+    expect(t.sockets.every((s) => s.closed)).toBe(true);
+    expect(t.registerBackgroundSync).not.toHaveBeenCalled();
+    const [calls, sockets] = [t.sync.mock.calls.length, t.sockets.length];
+    await t.controller.notifyLocalWrite();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(t.sync).toHaveBeenCalledTimes(calls);
+    expect(t.sockets).toHaveLength(sockets);
+
+    t.sync.mockResolvedValue(OK);
+    t.controller.keyChanged();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(t.controller.current.state).toBe('idle');
+    expect(t.sockets).toHaveLength(sockets + 1);
+    t.controller.stop();
+  });
+
+  it('a key that arrives while a refused sync is still running is tried right after it', async () => {
+    const t = setup();
+    let refuse!: (err: Error) => void;
+    t.sync.mockImplementationOnce(() => new Promise((_, reject) => (refuse = reject)));
+    t.controller.start();
+    await vi.advanceTimersByTimeAsync(20);
+    t.controller.keyChanged();
+    await vi.advanceTimersByTimeAsync(20);
+    refuse(new SyncHttpError(401, 'old key'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(t.sync).toHaveBeenCalledTimes(2);
+    expect(t.controller.current.state).toBe('idle');
+    t.controller.stop();
+  });
 });

@@ -3,7 +3,8 @@ import type { ChangeChannel } from './channel.ts';
 import type { LocalStore } from './local-store.ts';
 import { SyncHttpError, type SyncEngine } from './sync-engine.ts';
 
-export type SyncState = 'offline' | 'idle' | 'syncing' | 'error';
+/** `locked`: the space is private and the server refused this device's key (or it has none). */
+export type SyncState = 'offline' | 'idle' | 'syncing' | 'error' | 'locked';
 
 export interface SyncStatus {
   readonly state: SyncState;
@@ -36,7 +37,9 @@ export interface ControllerOptions {
   readonly source: string;
   /** e.g. `wss://host/ws?space=x`; omit to disable live updates. */
   readonly socketUrl?: string;
-  readonly createSocket?: (url: string) => SocketLike;
+  readonly createSocket?: (url: string, protocols: string[]) => SocketLike;
+  /** Subprotocols to offer: how the socket presents this device's key. */
+  readonly socketProtocols?: () => string[];
   readonly isNetworkOnline?: () => boolean;
   /** Ask the service worker to sync when connectivity returns, even if the tab closes. */
   readonly registerBackgroundSync?: () => Promise<void>;
@@ -158,9 +161,22 @@ export class SyncController {
     }
   }
 
+  /** This device's key changed: reconnect and sync with the new one. */
+  keyChanged(): void {
+    if (!this.started || !this.canSync()) return;
+    this.failures = 0;
+    this.socketFailures = 0;
+    this.closeSocket();
+    this.clearRetry();
+    if (this.status.state === 'locked') this.update({ state: 'idle', lastError: null });
+    this.connectSocket();
+    this.requestSync(0);
+  }
+
   /** Schedule a sync soon (coalesces bursts of triggers). */
   requestSync(delay = this.opts.debounceMs ?? 25): void {
-    if (!this.started || !this.canSync()) return;
+    // While locked, only a new key (or the user pressing Sync now) is worth another try.
+    if (!this.started || !this.canSync() || this.status.state === 'locked') return;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
@@ -190,6 +206,7 @@ export class SyncController {
       try {
         const summary = await this.opts.engine.sync();
         this.failures = 0;
+        this.connectSocket(); // closed while locked; otherwise a no-op
         if (summary.changed || summary.pushed > 0 || summary.rejected > 0) {
           this.opts.channel.post({ type: 'changed', source: this.opts.source });
         }
@@ -208,6 +225,13 @@ export class SyncController {
         if (!this.canSync()) {
           this.update({ state: 'offline', pending });
           return;
+        }
+        if (err instanceof SyncHttpError && err.status === 401) {
+          // Retrying cannot help. Edits stay in the outbox until the device gets a key.
+          this.failures = 0;
+          this.closeSocket();
+          this.update({ state: 'locked', lastError: message, pending });
+          continue; // unless a key arrived while this sync was running
         }
         const permanent = err instanceof SyncHttpError && err.permanent;
         const delay = this.backoff(this.failures);
@@ -263,10 +287,12 @@ export class SyncController {
   private connectSocket(): void {
     const { socketUrl, createSocket } = this.opts;
     if (!socketUrl || !this.started || !this.canSync() || this.socket || this.socketTimer) return;
-    const make = createSocket ?? ((url: string) => new WebSocket(url) as unknown as SocketLike);
+    if (this.status.state === 'locked') return;
+    const make =
+      createSocket ?? ((url: string, protocols: string[]) => new WebSocket(url, protocols) as unknown as SocketLike);
     let socket: SocketLike;
     try {
-      socket = make(socketUrl);
+      socket = make(socketUrl, this.opts.socketProtocols?.() ?? []);
     } catch {
       this.scheduleReconnect();
       return;
