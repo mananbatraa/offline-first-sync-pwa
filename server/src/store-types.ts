@@ -1,4 +1,4 @@
-import type { DocState, LogEntry, Op, RejectedOp, SnapshotPage } from '@ofs/core';
+import type { DocState, LogEntry, Op, RejectedOp, SnapshotPage, SpaceKeyInfo } from '@ofs/core';
 
 /** An operation the sync service has decided to refuse, with its reason. */
 export interface Refusal {
@@ -140,5 +140,14 @@ export interface OpStore {
   opsUpTo(space: string, pos: number): number;
   /** Drop a device's presence row (an admin "forget"). True if there was one. */
   forgetDevice(space: string, replica: string): boolean;
+  /** Whether the space has any key; without one it is open to everyone. */
+  isPrivate(space: string): boolean;
+  /** The key of `space` with this SHA-256, if any. */
+  findKey(space: string, hash: string): SpaceKeyInfo | null;
+  /** Every key of `space`, oldest first. */
+  keys(space: string): SpaceKeyInfo[];
+  addKey(space: string, hash: string, info: SpaceKeyInfo): void;
+  /** True if there was such a key. */
+  removeKey(space: string, id: string): boolean;
   close(): void;
 }

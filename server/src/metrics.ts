@@ -60,7 +60,10 @@ class Histogram {
 }
 
 export class Metrics {
-  readonly syncRequests = new Counter('ofs_sync_requests_total', 'Sync requests by result (ok, bad_request, error).');
+  readonly syncRequests = new Counter(
+    'ofs_sync_requests_total',
+    'Sync requests by result (ok, bad_request, denied, error).',
+  );
   readonly opsAppended = new Counter('ofs_ops_appended_total', 'Operations appended to the log.');
   readonly opsDuplicate = new Counter('ofs_ops_duplicate_total', 'Pushed operations the server already had (retries).');
   readonly opsRejected = new Counter('ofs_ops_rejected_total', 'Pushed operations refused (invalid or clock skew).');
@@ -72,6 +75,10 @@ export class Metrics {
   readonly compactions = new Counter('ofs_compactions_total', 'Log compactions by result (ok, error).');
   readonly opsCompacted = new Counter('ofs_ops_compacted_total', 'Operations folded into snapshots and deleted.');
   readonly wsPokes = new Counter('ofs_ws_pokes_total', 'Poke messages sent to WebSocket clients.');
+  readonly accessDenied = new Counter(
+    'ofs_access_denied_total',
+    'Requests to private spaces turned away, by status (401 no valid key, 403 role too low).',
+  );
   readonly syncDuration = new Histogram(
     'ofs_sync_request_duration_seconds',
     'Time to handle one sync request.',
@@ -89,6 +96,7 @@ export class Metrics {
       this.compactions,
       this.opsCompacted,
       this.wsPokes,
+      this.accessDenied,
       this.syncDuration,
     ].map((m) => m.render());
     for (const [name, g] of Object.entries(gauges)) {

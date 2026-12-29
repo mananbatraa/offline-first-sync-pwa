@@ -45,6 +45,23 @@ describe.each<[string, () => OpStore]>([
     expect(r.rejected[0]!.reason).toMatch(/different operation/);
   });
 
+  it('keeps access keys per space, by hash, oldest first', () => {
+    expect(store.isPrivate('s')).toBe(false);
+    const owner = { id: 'k1', role: 'owner', label: 'Anna', createdAt: 1 } as const;
+    const viewer = { id: 'k2', role: 'viewer', label: '', createdAt: 2 } as const;
+    store.addKey('s', 'hash-2', viewer);
+    store.addKey('s', 'hash-1', owner);
+    expect(store.isPrivate('s')).toBe(true);
+    expect(store.isPrivate('other')).toBe(false);
+    expect(store.findKey('s', 'hash-1')).toEqual(owner);
+    expect(store.findKey('other', 'hash-1')).toBeNull();
+    expect(store.keys('s')).toEqual([owner, viewer]);
+    expect(store.removeKey('other', 'k2')).toBe(false);
+    expect(store.removeKey('s', 'k2')).toBe(true);
+    expect(store.removeKey('s', 'k2')).toBe(false);
+    expect(store.keys('s')).toEqual([owner]);
+  });
+
   it('refuses a gap without consuming the sequence number', () => {
     const d = new TestDevice('dev1');
     const first = d.write('t1', { title: 'a' });

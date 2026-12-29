@@ -6,6 +6,7 @@ import {
   type Op,
   type RejectedOp,
   type SnapshotPage,
+  type SpaceKeyInfo,
   type VersionVector,
 } from '@ofs/core';
 import {
@@ -36,6 +37,7 @@ interface Space {
   docs: Map<string, DocState>;
   snapshot: Snapshot;
   presence: Map<string, { firstSeenAt: number; lastSeenAt: number; cursor: number }>;
+  keys: Map<string, SpaceKeyInfo>; // by hash
 }
 
 /**
@@ -57,6 +59,7 @@ export class MemoryStore implements OpStore {
         docs: new Map(),
         snapshot: { at: 0, vv: {}, docs: new Map(), folded: 0 },
         presence: new Map(),
+        keys: new Map(),
       };
       this.bySpace.set(name, s);
     }
@@ -239,6 +242,28 @@ export class MemoryStore implements OpStore {
 
   forgetDevice(name: string, replica: string): boolean {
     return this.space(name).presence.delete(replica);
+  }
+
+  isPrivate(name: string): boolean {
+    return this.space(name).keys.size > 0;
+  }
+
+  findKey(name: string, hash: string): SpaceKeyInfo | null {
+    return this.space(name).keys.get(hash) ?? null;
+  }
+
+  keys(name: string): SpaceKeyInfo[] {
+    return [...this.space(name).keys.values()].sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  addKey(name: string, hash: string, info: SpaceKeyInfo): void {
+    this.space(name).keys.set(hash, info);
+  }
+
+  removeKey(name: string, id: string): boolean {
+    const keys = this.space(name).keys;
+    for (const [hash, k] of keys) if (k.id === id) return keys.delete(hash);
+    return false;
   }
 
   replicaSeq(space: string, replica: string): number {

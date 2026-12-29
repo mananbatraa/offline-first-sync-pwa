@@ -7,6 +7,7 @@ import {
   type Op,
   type RejectedOp,
   type SnapshotPage,
+  type SpaceKeyInfo,
   type VersionVector,
 } from '@ofs/core';
 
@@ -92,6 +93,17 @@ export class SqliteStore implements OpStore {
         body    TEXT    NOT NULL,
         at      INTEGER NOT NULL,
         PRIMARY KEY (space, replica, seq)
+      ) STRICT;
+      -- Access keys. A space with at least one is private; only hashes are kept.
+      CREATE TABLE IF NOT EXISTS space_keys (
+        space      TEXT    NOT NULL,
+        hash       TEXT    NOT NULL,
+        id         TEXT    NOT NULL,
+        role       TEXT    NOT NULL CHECK (role IN ('viewer', 'editor', 'owner')),
+        label      TEXT    NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (space, hash),
+        UNIQUE (space, id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS docs (
         space      TEXT NOT NULL,
@@ -386,6 +398,36 @@ export class SqliteStore implements OpStore {
   forgetDevice(space: string, replica: string): boolean {
     const r = this.db.prepare('DELETE FROM presence WHERE space = ? AND replica = ?').run(space, replica);
     return Number(r.changes) > 0;
+  }
+
+  isPrivate(space: string): boolean {
+    return this.db.prepare('SELECT 1 FROM space_keys WHERE space = ? LIMIT 1').get(space) !== undefined;
+  }
+
+  findKey(space: string, hash: string): SpaceKeyInfo | null {
+    const row = this.db
+      .prepare('SELECT id, role, label, created_at AS createdAt FROM space_keys WHERE space = ? AND hash = ?')
+      .get(space, hash) as SpaceKeyInfo | undefined;
+    return row ? { ...row } : null;
+  }
+
+  keys(space: string): SpaceKeyInfo[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, role, label, created_at AS createdAt FROM space_keys WHERE space = ? ORDER BY created_at, rowid',
+      )
+      .all(space) as unknown as SpaceKeyInfo[];
+    return rows.map((r) => ({ ...r }));
+  }
+
+  addKey(space: string, hash: string, info: SpaceKeyInfo): void {
+    this.db
+      .prepare('INSERT INTO space_keys (space, hash, id, role, label, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(space, hash, info.id, info.role, info.label, info.createdAt);
+  }
+
+  removeKey(space: string, id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM space_keys WHERE space = ? AND id = ?').run(space, id).changes) > 0;
   }
 
   replicaSeq(space: string, replica: string): number {
